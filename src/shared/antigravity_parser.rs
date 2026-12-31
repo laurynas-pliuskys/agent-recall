@@ -79,10 +79,6 @@ impl AntigravityParser {
 
             let value: Value = match serde_json::from_str(trimmed) {
                 Ok(value) => value,
-                Err(_) if line_index + 1 == lines.len() && trimmed.starts_with('{') => {
-                    // Active transcripts may end with one partially-written JSON object.
-                    continue;
-                }
                 Err(error) => bail!(
                     "invalid JSON at {}:{}: {}",
                     path.display(),
@@ -90,6 +86,13 @@ impl AntigravityParser {
                     error
                 ),
             };
+            if !value.is_object() {
+                bail!(
+                    "expected JSON object at {}:{}",
+                    path.display(),
+                    line_index + 1
+                );
+            }
 
             let message_type = match value
                 .get("type")
@@ -307,20 +310,37 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_partial_trailing_json_object_and_rejects_mid_file_corruption() {
+    fn rejects_partial_trailing_malformed_final_and_mid_file_invalid_json() {
         let temp = TempDir::new().unwrap();
-        let live_path = transcript_path(temp.path(), "live-sess", "transcript_full.jsonl");
+
+        let partial_path = transcript_path(temp.path(), "partial-sess", "transcript_full.jsonl");
         std::fs::write(
-            &live_path,
+            &partial_path,
             "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-31T21:00:00Z\",\"content\":\"Hello\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESP",
         )
         .unwrap();
+        let err = AntigravityParser::new()
+            .parse_file(&partial_path)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(":2:")
+        );
 
-        let entries = AntigravityParser::new()
-            .parse_file(&live_path)
-            .unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].content, "Hello");
+        let malformed_final =
+            transcript_path(temp.path(), "malformed-final-sess", "transcript_full.jsonl");
+        std::fs::write(
+            &malformed_final,
+            "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-31T21:00:00Z\",\"content\":\"Hello\"}\n{bad json}\n",
+        )
+        .unwrap();
+        let err = AntigravityParser::new()
+            .parse_file(&malformed_final)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(":2:")
+        );
 
         let corrupt_path = transcript_path(temp.path(), "corrupt-sess", "transcript_full.jsonl");
         std::fs::write(
@@ -334,6 +354,16 @@ mod tests {
         assert!(
             err.to_string()
                 .contains(":1:")
+        );
+
+        let non_object = transcript_path(temp.path(), "non-object-sess", "transcript_full.jsonl");
+        std::fs::write(&non_object, "123\n").unwrap();
+        let err = AntigravityParser::new()
+            .parse_file(&non_object)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("expected JSON object")
         );
     }
 

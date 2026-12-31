@@ -478,3 +478,378 @@ fn preserves_existing_history_across_sources_and_after_source_removal() {
         1
     );
 }
+
+#[test]
+fn incomplete_full_transcript_preserves_fallback_through_retry_and_recovers() {
+    let temp = TempDir::new().unwrap();
+    let cache_dir = temp
+        .path()
+        .join("cache");
+    let root = temp
+        .path()
+        .join("gemini");
+    let brain_dirs = vec![
+        root.join("antigravity-cli")
+            .join("brain"),
+    ];
+
+    let fallback = write_transcript(
+        &root,
+        "antigravity-cli",
+        "sess-interrupted-fallback",
+        "transcript.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Explain the brix snapshot backup schedule."}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","content":"Compact fallback reply: snapshots run nightly at 02:00 UTC."}"#,
+        ],
+    );
+
+    let mut indexer = SearchIndexer::new(&cache_dir).unwrap();
+    let mut cache = CacheManager::new(&cache_dir).unwrap();
+
+    // 1. Index complete two-message fallback transcript.
+    let initial_files = discover_antigravity_jsonl_files_in(&brain_dirs).unwrap();
+    assert_eq!(initial_files, vec![fallback.clone()]);
+    let initial = cache
+        .update_incremental(&mut indexer, initial_files)
+        .unwrap();
+    assert_eq!(initial.indexed_artifacts, 1);
+    assert_eq!(initial.indexed_primary_records, 2);
+    assert_eq!(initial.parse_failures, 0);
+
+    let assert_both_fallback_messages_searchable = |cache: &CacheManager| {
+        let engine = SearchEngine::new(
+            &cache_dir,
+            cache
+                .get_session_counts()
+                .clone(),
+        )
+        .unwrap();
+        let prompt_hits = engine
+            .search(SearchQuery {
+                text: "snapshot backup schedule".to_string(),
+                source_filter: Some(Source::Antigravity),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(prompt_hits.len(), 1);
+        let reply_hits = engine
+            .search(SearchQuery {
+                text: "nightly UTC".to_string(),
+                source_filter: Some(Source::Antigravity),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reply_hits.len(), 1);
+        let msgs = engine
+            .get_session_messages_for_source(Source::Antigravity, "sess-interrupted-fallback")
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].source_artifact, fallback);
+        assert_eq!(msgs[1].source_artifact, fallback);
+    };
+    assert_both_fallback_messages_searchable(&cache);
+
+    // 2. Add an incomplete `transcript_full.jsonl` with first message + half-written second JSON object.
+    let full = write_transcript(
+        &root,
+        "antigravity-cli",
+        "sess-interrupted-fallback",
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Explain the brix snapshot backup schedule."}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","content":"Full reply truncated mid-obj"#,
+        ],
+    );
+    let full_files = discover_antigravity_jsonl_files_in(&brain_dirs).unwrap();
+    assert_eq!(full_files, vec![full.clone()]);
+
+    // Interrupted attempt must preserve fallback and keep full file pending for retry.
+    let interrupted = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(interrupted.candidates, 1);
+    assert_eq!(interrupted.indexed_artifacts, 0);
+    assert_eq!(interrupted.parse_failures, 1);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 1));
+    assert_both_fallback_messages_searchable(&cache);
+
+    // Retry while still half-written must keep reporting pending and preserve both messages.
+    let retry = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(retry.candidates, 1);
+    assert_eq!(retry.indexed_artifacts, 0);
+    assert_eq!(retry.parse_failures, 1);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 1));
+    assert_both_fallback_messages_searchable(&cache);
+
+    // Malformed final line like `{bad json}` must also fail cleanly and preserve fallback.
+    std::fs::write(
+        &full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"Explain the brix snapshot backup schedule.\"}\n{bad json}\n",
+    )
+    .unwrap();
+    let malformed = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(malformed.indexed_artifacts, 0);
+    assert_eq!(malformed.parse_failures, 1);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 1));
+    assert_both_fallback_messages_searchable(&cache);
+
+    // Truncated on a clean newline boundary (1 valid line, missing step-1) or temporarily empty
+    // must also preserve the two-message fallback.
+    std::fs::write(
+        &full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"Explain the brix snapshot backup schedule.\"}\n",
+    )
+    .unwrap();
+    let truncated_prefix = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(truncated_prefix.indexed_artifacts, 0);
+    assert_eq!(truncated_prefix.parse_failures, 1);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 1));
+    assert_both_fallback_messages_searchable(&cache);
+
+    std::fs::write(&full, "").unwrap();
+    let empty_full = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(empty_full.indexed_artifacts, 0);
+    assert_eq!(empty_full.parse_failures, 1);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 1));
+    assert_both_fallback_messages_searchable(&cache);
+
+    // 3. Finish writing the full transcript; fallback must be replaced exactly once.
+    std::fs::write(
+        &full,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Explain the brix snapshot backup schedule."}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","content":"Full untruncated reply: snapshots run nightly at 02:00 UTC with 14-day retention."}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let recovered = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(recovered.candidates, 1);
+    assert_eq!(recovered.indexed_artifacts, 1);
+    assert_eq!(recovered.indexed_primary_records, 2);
+    assert_eq!(recovered.parse_failures, 0);
+    assert_eq!(cache.quick_health_check(&full_files), (0, 0));
+    assert_eq!(
+        cache
+            .get_basic_stats()
+            .0,
+        1
+    );
+    assert_eq!(
+        cache
+            .get_basic_stats()
+            .1,
+        2
+    );
+
+    // Repeat indexing converges with zero work and zero duplicates.
+    let converged = cache
+        .update_incremental(&mut indexer, full_files.clone())
+        .unwrap();
+    assert_eq!(converged.candidates, 0);
+    assert_eq!(converged.indexed_artifacts, 0);
+    assert_eq!(converged.unchanged_artifacts, 1);
+    assert_eq!(converged.parse_failures, 0);
+
+    let engine = SearchEngine::new(
+        &cache_dir,
+        cache
+            .get_session_counts()
+            .clone(),
+    )
+    .unwrap();
+    let msgs = engine
+        .get_session_messages_for_source(Source::Antigravity, "sess-interrupted-fallback")
+        .unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0].source_artifact, full);
+    assert_eq!(msgs[1].source_artifact, full);
+    assert!(
+        msgs[1]
+            .content
+            .contains("14-day retention")
+    );
+    assert!(
+        engine
+            .search(SearchQuery {
+                text: "\"Compact fallback reply\"".to_string(),
+                source_filter: Some(Source::Antigravity),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn same_path_temporarily_empty_or_malformed_rewrite_preserves_last_good_index() {
+    let temp = TempDir::new().unwrap();
+    let cache_dir = temp
+        .path()
+        .join("cache");
+    let root = temp
+        .path()
+        .join("gemini");
+
+    let full = write_transcript(
+        &root,
+        "antigravity-cli",
+        "sess-same-path-rewrite",
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Audit the systemd timer for agent-recall."}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:04Z","content":"The timer fires every 15 minutes with Persistent=true."}"#,
+        ],
+    );
+
+    let mut indexer = SearchIndexer::new(&cache_dir).unwrap();
+    let mut cache = CacheManager::new(&cache_dir).unwrap();
+    let initial = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(initial.indexed_artifacts, 1);
+    assert_eq!(initial.indexed_primary_records, 2);
+
+    let assert_last_good_two_messages = |cache: &CacheManager| {
+        let engine = SearchEngine::new(
+            &cache_dir,
+            cache
+                .get_session_counts()
+                .clone(),
+        )
+        .unwrap();
+        let msgs = engine
+            .get_session_messages_for_source(Source::Antigravity, "sess-same-path-rewrite")
+            .unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(
+            msgs[0]
+                .content
+                .contains("systemd timer")
+        );
+        assert!(
+            msgs[1]
+                .content
+                .contains("Persistent=true")
+        );
+    };
+
+    // 1. Temporarily empty same-path file must not drop 2 records to 0.
+    std::fs::write(&full, "").unwrap();
+    let empty_pass = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(empty_pass.indexed_artifacts, 0);
+    assert_eq!(empty_pass.parse_failures, 1);
+    assert_eq!(
+        cache.quick_health_check(std::slice::from_ref(&full)),
+        (1, 0)
+    );
+    assert_last_good_two_messages(&cache);
+
+    // Retry while still empty still preserves both records and remains stale.
+    let empty_retry = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(empty_retry.indexed_artifacts, 0);
+    assert_eq!(empty_retry.parse_failures, 1);
+    assert_eq!(
+        cache.quick_health_check(std::slice::from_ref(&full)),
+        (1, 0)
+    );
+    assert_last_good_two_messages(&cache);
+
+    // 2. Same-path file with malformed trailing JSON must preserve both records.
+    std::fs::write(
+        &full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"Audit the systemd timer for agent-recall.\"}\n{bad json}\n",
+    )
+    .unwrap();
+    let malformed = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(malformed.indexed_artifacts, 0);
+    assert_eq!(malformed.parse_failures, 1);
+    assert_eq!(
+        cache.quick_health_check(std::slice::from_ref(&full)),
+        (1, 0)
+    );
+    assert_last_good_two_messages(&cache);
+
+    // 3. Same-path file truncated cleanly to 1 valid line (losing step-1) must preserve both records.
+    std::fs::write(
+        &full,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"Audit the systemd timer for agent-recall.\"}\n",
+    )
+    .unwrap();
+    let truncated = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(truncated.indexed_artifacts, 0);
+    assert_eq!(truncated.parse_failures, 1);
+    assert_eq!(
+        cache.quick_health_check(std::slice::from_ref(&full)),
+        (1, 0)
+    );
+    assert_last_good_two_messages(&cache);
+
+    // 4. Completing the rewrite with all prior steps plus a new step recovers cleanly.
+    std::fs::write(
+        &full,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Audit the systemd timer for agent-recall."}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:04Z","content":"The timer fires every 15 minutes with Persistent=true."}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:09Z","content":"Added RandomizedDelaySec=30s to smooth load spikes."}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let recovered = cache
+        .update_incremental(&mut indexer, vec![full.clone()])
+        .unwrap();
+    assert_eq!(recovered.candidates, 1);
+    assert_eq!(recovered.indexed_artifacts, 1);
+    assert_eq!(recovered.indexed_primary_records, 3);
+    assert_eq!(recovered.parse_failures, 0);
+    assert_eq!(
+        cache.quick_health_check(std::slice::from_ref(&full)),
+        (0, 0)
+    );
+
+    let converged = cache
+        .update_incremental(&mut indexer, vec![full])
+        .unwrap();
+    assert_eq!(converged.candidates, 0);
+    assert_eq!(converged.unchanged_artifacts, 1);
+
+    let engine = SearchEngine::new(
+        &cache_dir,
+        cache
+            .get_session_counts()
+            .clone(),
+    )
+    .unwrap();
+    let msgs = engine
+        .get_session_messages_for_source(Source::Antigravity, "sess-same-path-rewrite")
+        .unwrap();
+    assert_eq!(msgs.len(), 3);
+    assert!(
+        msgs[2]
+            .content
+            .contains("RandomizedDelaySec=30s")
+    );
+}

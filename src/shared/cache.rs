@@ -291,6 +291,19 @@ impl CacheManager {
                             .clone(),
                     );
             }
+            if parsed_file.source == Source::Antigravity
+                && self
+                    .antigravity_update_would_lose_history(&parsed_file.path, &primary_record_ids)
+            {
+                warn!(
+                    "Preserving last good index for incomplete Antigravity transcript {}",
+                    parsed_file
+                        .path
+                        .display()
+                );
+                outcome.parse_failures += 1;
+                continue;
+            }
             self.reconcile_moved_conversations(
                 indexer,
                 parsed_file.source,
@@ -380,6 +393,80 @@ impl CacheManager {
         }
 
         Ok(outcome)
+    }
+
+    /// Guard Antigravity incremental updates against incomplete or temporarily
+    /// empty/truncated rewrites (both same-path rewrites and a full transcript
+    /// superseding a compact fallback). When previously indexed Antigravity
+    /// records for the same path or conversation are absent from the incoming
+    /// parse, reject the update so the last good index is preserved and the file
+    /// remains eligible for retry.
+    fn antigravity_update_would_lose_history(
+        &self,
+        path: &Path,
+        incoming_ids_by_conversation: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        let Ok(session_id) =
+            super::antigravity_parser::AntigravityParser::session_id_from_path(path)
+        else {
+            return false;
+        };
+        let conversation_key = Source::Antigravity.conversation_key(&session_id);
+        let incoming_ids: HashSet<&str> = incoming_ids_by_conversation
+            .get(&conversation_key)
+            .map(|ids| {
+                ids.iter()
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (cached_path, cached_meta) in &self
+            .metadata
+            .indexed_files
+        {
+            if cached_meta.source != Source::Antigravity {
+                continue;
+            }
+            let same_path = cached_path == path;
+            let same_conversation = cached_meta
+                .primary_record_ids
+                .contains_key(&conversation_key)
+                || cached_meta
+                    .conversation_entry_counts
+                    .contains_key(&conversation_key)
+                || cached_meta
+                    .conversation_counts
+                    .contains_key(&conversation_key);
+            if !same_path && !same_conversation {
+                continue;
+            }
+
+            if let Some(previous_ids) = cached_meta
+                .primary_record_ids
+                .get(&conversation_key)
+                && !previous_ids.is_empty()
+            {
+                if previous_ids
+                    .iter()
+                    .any(|id| !incoming_ids.contains(id.as_str()))
+                {
+                    return true;
+                }
+            } else {
+                let previous_count = cached_meta
+                    .conversation_entry_counts
+                    .get(&conversation_key)
+                    .copied()
+                    .or_else(|| same_path.then_some(cached_meta.entry_count))
+                    .unwrap_or(0);
+                if previous_count > 0 && incoming_ids.len() < previous_count {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     fn reconcile_moved_conversations(

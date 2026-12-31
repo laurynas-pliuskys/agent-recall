@@ -1155,12 +1155,35 @@ fn view_session(
                 .source_artifact
                 .exists()
         {
-            shared::read_conversation(
+            let resolved_session_id = first
+                .session_id
+                .clone();
+            match shared::read_conversation(
                 first.source,
                 &first.source_artifact,
-                &first.session_id,
+                &resolved_session_id,
                 true,
-            )?
+            ) {
+                Ok(entries)
+                    if first.source != shared::Source::Antigravity
+                        || entries.len() >= results.len() =>
+                {
+                    entries
+                }
+                _ => {
+                    eprintln!(
+                        "Warning: source artifact incomplete or unreadable, falling back to index"
+                    );
+                    return view_session_from_results(
+                        results,
+                        &resolved_session_id,
+                        truncate_length,
+                        center_on,
+                        context_before,
+                        context_after,
+                    );
+                }
+            }
         } else {
             eprintln!(
                 "Warning: source artifact not found, falling back to index (content may be truncated)"

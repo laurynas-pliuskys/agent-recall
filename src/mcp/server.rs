@@ -996,13 +996,32 @@ impl McpServer {
             self.ensure_artifact_fresh(&artifact_path)?;
 
             // Read the source artifact directly for full-fidelity content.
-            let entries = crate::shared::read_conversation(
+            // Fall back to the retained index if an Antigravity transcript is
+            // mid-write (malformed or temporarily truncated).
+            match crate::shared::read_conversation(
                 artifact_source,
                 &artifact_path,
                 &resolved_session_id,
                 true,
-            )?;
-            return self.format_session_entries(entries, &resolved_session_id, &args);
+            ) {
+                Ok(entries)
+                    if artifact_source != crate::shared::Source::Antigravity
+                        || entries.len() >= indexed_messages.len() =>
+                {
+                    return self.format_session_entries(entries, &resolved_session_id, &args);
+                }
+                Ok(_) | Err(_) if !indexed_messages.is_empty() => {
+                    return self.format_session_from_index(
+                        indexed_messages,
+                        &resolved_session_id,
+                        &args,
+                    );
+                }
+                Ok(entries) => {
+                    return self.format_session_entries(entries, &resolved_session_id, &args);
+                }
+                Err(error) => return Err(error),
+            }
         };
 
         self.format_session_from_index(indexed_messages, session_id, &args)

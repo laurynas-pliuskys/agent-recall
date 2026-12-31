@@ -1,6 +1,6 @@
 # Agent Recall
 
-**CLI + MCP service for searching Claude Code, Claude web exports, and Codex conversation history.**
+**CLI + MCP service for searching Claude Code, Claude web exports, Codex, and Antigravity conversation history.**
 
 A single binary that works two ways:
 - **CLI**: Search your conversations from the terminal (`agent-recall search "rust async"`)
@@ -59,7 +59,7 @@ the original rollout unless that rollout remains available.
 - Configurable result limits and project-based filtering
 
 ### 🎯 **Smart Features**
-- **Auto-discovery** of Claude Code (`~/.claude/projects/`) and Codex (`$CODEX_HOME/sessions/` and `archived_sessions/`) transcripts
+- **Auto-discovery** of Claude Code (`~/.claude/projects/`), Codex (`$CODEX_HOME/sessions/` and `archived_sessions/`), and Antigravity (`~/.gemini/antigravity-cli/brain/` and `~/.gemini/antigravity-ide/brain/`) transcripts
 - **Two-tier Codex evidence retrieval**: Keeps the primary conversation index focused while preserving full textual tool references in the original rollout for conversation-scoped search
 - **Source-qualified identity**: Prevents same-looking Claude and Codex session/message IDs from colliding
 - **Passive health monitoring**: Warns when index is stale, offers reindex tool
@@ -313,6 +313,40 @@ Codex textual tool payloads are not stored in the primary index. They remain in 
 - **Linux**: `~/.cache/agent-recall/`
 - **macOS**: `~/Library/Caches/agent-recall/`
 - **Windows**: `%LOCALAPPDATA%\agent-recall\`
+
+### Upgrading from v2.1.1 (Antigravity Cache Compatibility & Rollback)
+
+Adding the native `antigravity` source does not change the Tantivy schema, so existing indexed Claude Code, Claude web, and Codex history is preserved in place during incremental indexing. However, once any Antigravity transcript is indexed, `cache-metadata.json` records `"source": "antigravity"`. Older binaries (such as `v2.1.1`) do not recognize that enum variant and will fail to open the shared cache across all sources (`index status`, `search`, and MCP startup).
+
+**Safe rollout:**
+1. Stop all running `agent-recall` CLI and MCP processes that share `~/.cache/agent-recall/` (for example, close or pause MCP clients using the old binary).
+2. Snapshot the complete cache directory before first indexing with the new binary:
+   ```bash
+   cp -a ~/.cache/agent-recall ~/.cache/agent-recall.v2.1.1.bak
+   ```
+3. Upgrade every CLI and MCP binary sharing that cache directory together before restarting MCP servers or running `agent-recall` commands.
+4. Verify the upgraded binary and incremental indexing:
+   ```bash
+   agent-recall --version
+   agent-recall index
+   agent-recall search "test" --source antigravity
+   ```
+
+**Safe rollback to v2.1.1:**
+1. Stop all running `agent-recall` CLI and MCP processes sharing the cache.
+2. Restore the `v2.1.1` binary for every client sharing the cache.
+3. Restore the complete pre-upgrade cache snapshot (both the Tantivy index files and `cache-metadata.json`):
+   ```bash
+   mv ~/.cache/agent-recall ~/.cache/agent-recall.post-upgrade.bak
+   cp -a ~/.cache/agent-recall.v2.1.1.bak ~/.cache/agent-recall
+   ```
+4. Verify `v2.1.1` can read retained history again:
+   ```bash
+   agent-recall index
+   agent-recall search "<known-term>" --source codex
+   ```
+
+> **Warning:** Do not use `agent-recall cache clear` or `agent-recall index rebuild --allow-history-loss` to roll back. Clearing or rebuilding the cache permanently loses retained conversations whose original source transcripts are no longer on disk. Always roll back by restoring the complete pre-upgrade cache snapshot.
 
 ## Troubleshooting
 
