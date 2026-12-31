@@ -8,6 +8,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use strip_ansi_escapes::strip_str;
 
+/// Shared completeness rule for Antigravity indexing and session reads.
+/// Preserves the last good index during interrupted/truncated writes (such as
+/// temporarily empty files or truncated prefixes) while allowing completed
+/// rewrites — including changed step IDs — to replace prior records cleanly.
+pub fn is_complete_antigravity_update(incoming_count: usize, previous_count: usize) -> bool {
+    previous_count == 0 || incoming_count >= previous_count
+}
+
 /// Parser for plain-text Antigravity JSONL transcripts (`transcript_full.jsonl`
 /// or fallback `transcript.jsonl`).
 ///

@@ -995,33 +995,47 @@ impl McpServer {
         {
             self.ensure_artifact_fresh(&artifact_path)?;
 
+            if artifact_source == crate::shared::Source::Antigravity {
+                // Fall back to the retained index only for Antigravity when the
+                // transcript is mid-write (malformed or temporarily truncated).
+                match crate::shared::read_conversation(
+                    artifact_source,
+                    &artifact_path,
+                    &resolved_session_id,
+                    true,
+                ) {
+                    Ok(entries)
+                        if crate::shared::is_complete_antigravity_update(
+                            entries.len(),
+                            indexed_messages.len(),
+                        ) =>
+                    {
+                        return self.format_session_entries(entries, &resolved_session_id, &args);
+                    }
+                    Ok(_) | Err(_) if !indexed_messages.is_empty() => {
+                        return self.format_session_from_index(
+                            indexed_messages,
+                            &resolved_session_id,
+                            &args,
+                        );
+                    }
+                    Ok(entries) => {
+                        return self.format_session_entries(entries, &resolved_session_id, &args);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+
             // Read the source artifact directly for full-fidelity content.
-            // Fall back to the retained index if an Antigravity transcript is
-            // mid-write (malformed or temporarily truncated).
-            match crate::shared::read_conversation(
+            // Preserve native parse errors for Claude, ClaudeWeb, and Codex so
+            // missing source-backed tool evidence is never silently dropped.
+            let entries = crate::shared::read_conversation(
                 artifact_source,
                 &artifact_path,
                 &resolved_session_id,
                 true,
-            ) {
-                Ok(entries)
-                    if artifact_source != crate::shared::Source::Antigravity
-                        || entries.len() >= indexed_messages.len() =>
-                {
-                    return self.format_session_entries(entries, &resolved_session_id, &args);
-                }
-                Ok(_) | Err(_) if !indexed_messages.is_empty() => {
-                    return self.format_session_from_index(
-                        indexed_messages,
-                        &resolved_session_id,
-                        &args,
-                    );
-                }
-                Ok(entries) => {
-                    return self.format_session_entries(entries, &resolved_session_id, &args);
-                }
-                Err(error) => return Err(error),
-            }
+            )?;
+            return self.format_session_entries(entries, &resolved_session_id, &args);
         };
 
         self.format_session_from_index(indexed_messages, session_id, &args)

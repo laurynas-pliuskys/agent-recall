@@ -853,3 +853,488 @@ fn same_path_temporarily_empty_or_malformed_rewrite_preserves_last_good_index() 
             .contains("RandomizedDelaySec=30s")
     );
 }
+
+struct IsolatedEnv {
+    _temp: TempDir,
+    home: PathBuf,
+    config: PathBuf,
+    cache: PathBuf,
+    data: PathBuf,
+    codex_home: PathBuf,
+}
+
+impl IsolatedEnv {
+    fn new() -> Self {
+        let temp = TempDir::new().unwrap();
+        let home = temp
+            .path()
+            .join("home");
+        let config = temp
+            .path()
+            .join("config");
+        let cache = temp
+            .path()
+            .join("cache");
+        let data = temp
+            .path()
+            .join("data");
+        let codex_home = home.join(".codex");
+        for dir in [&home, &config, &cache, &data, &codex_home.join("sessions")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        Self {
+            _temp: temp,
+            home,
+            config,
+            cache,
+            data,
+            codex_home,
+        }
+    }
+
+    fn cli(&self, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(env!("CARGO_BIN_EXE_agent-recall"))
+            .args(args)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("CODEX_HOME", &self.codex_home)
+            .env("HYPERLINKS", "0")
+            .output()
+            .expect("failed to execute agent-recall CLI")
+    }
+
+    fn mcp_session(&self, requests: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_agent-recall"))
+            .arg("mcp")
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("CODEX_HOME", &self.codex_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn agent-recall mcp");
+
+        {
+            let stdin = child
+                .stdin
+                .as_mut()
+                .unwrap();
+            for request in requests {
+                writeln!(stdin, "{}", serde_json::to_string(request).unwrap()).unwrap();
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .expect("failed waiting for agent-recall mcp");
+        assert!(
+            output
+                .status
+                .success(),
+            "agent-recall mcp failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                !line
+                    .trim()
+                    .is_empty()
+            })
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+#[test]
+fn cli_and_mcp_step_id_rewrite_and_later_turns_recover_and_converge() {
+    let env = IsolatedEnv::new();
+    let gemini = env
+        .home
+        .join(".gemini");
+    let session_id = "ag-rewrite-steps-001";
+
+    // 1. Index a complete transcript with steps 0, 2, 4.
+    let transcript = write_transcript(
+        &gemini,
+        "antigravity-cli",
+        session_id,
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Initial prompt about brix firewall rules."}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:02Z","model":"gemini-4-neon-high","content":"obsolete_step_two_reply before rewind."}"#,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:04Z","model":"gemini-4-neon-high","content":"Summary after step four."}"#,
+        ],
+    );
+
+    let initial_search = env.cli(&[
+        "search",
+        "obsolete_step_two_reply",
+        "--source",
+        "antigravity",
+    ]);
+    assert!(
+        initial_search
+            .status
+            .success()
+    );
+    assert!(String::from_utf8_lossy(&initial_search.stdout).contains("obsolete_step_two_reply"));
+
+    // 2. Rewrite same file as valid JSONL with changed step IDs (0, 3, 4) and reindex.
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Initial prompt about brix firewall rules."}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:03Z","model":"gemini-4-neon-high","content":"rewritten_step_three_reply with updated nftables rule."}"#,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:04Z","model":"gemini-4-neon-high","content":"Summary after step four."}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    let rewrite_search = env.cli(&[
+        "search",
+        "rewritten_step_three_reply",
+        "--source",
+        "antigravity",
+    ]);
+    assert!(
+        rewrite_search
+            .status
+            .success()
+    );
+    assert!(String::from_utf8_lossy(&rewrite_search.stdout).contains("rewritten_step_three_reply"));
+
+    // 3. Append a new prompt and reply at steps 5, 6.
+    std::fs::write(
+        &transcript,
+        [
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Initial prompt about brix firewall rules."}"#,
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:03Z","model":"gemini-4-neon-high","content":"rewritten_step_three_reply with updated nftables rule."}"#,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:04Z","model":"gemini-4-neon-high","content":"Summary after step four."}"#,
+            r#"{"step_index":5,"type":"USER_INPUT","created_at":"2026-12-30T10:00:05Z","content":"later_turn_prompt_token verify IPv6 egress."}"#,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:06Z","model":"gemini-4-neon-high","content":"later_turn_reply_token IPv6 egress policy verified."}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    // 4. Reindex twice via MCP and verify search, session reads, and exact lookups all agree.
+    let mcp_responses = env.mcp_session(&[
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "reindex", "arguments": {} }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "reindex", "arguments": {} }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "search_conversations",
+                "arguments": { "query": "later_turn_prompt_token", "source": "antigravity" }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_messages",
+                "arguments": {
+                    "source": "antigravity",
+                    "session_id": session_id,
+                    "truncate_length": 0
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "get_messages",
+                "arguments": {
+                    "source": "antigravity",
+                    "session_id": session_id,
+                    "ids": ["step-3", "step-5", "step-6"]
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "get_messages",
+                "arguments": {
+                    "source": "antigravity",
+                    "session_id": session_id,
+                    "ids": ["step-2"]
+                }
+            }
+        }),
+    ]);
+
+    assert_eq!(mcp_responses.len(), 6);
+    let reindex_1 = mcp_responses[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    // MCP server auto-indexes on startup, so either startup or first reindex processed the rewrite;
+    // by the second reindex it must converge cleanly with 0 failures and 0 stale/new remaining.
+    assert!(reindex_1.contains("0 parse failures"));
+    assert!(reindex_1.contains("0 stale + 0 new remain"));
+
+    let reindex_2 = mcp_responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(reindex_2.contains("0 of 0 candidate artifacts processed"));
+    assert!(reindex_2.contains("1 unchanged, 0 parse failures; 0 stale + 0 new remain"));
+
+    let mcp_search = mcp_responses[2]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mcp_search.contains("later_turn_prompt_token"));
+    assert!(mcp_search.contains("step-5"));
+
+    let mcp_session = mcp_responses[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mcp_session.contains("(5 msgs)"));
+    assert!(mcp_session.contains("rewritten_step_three_reply"));
+    assert!(mcp_session.contains("later_turn_prompt_token"));
+    assert!(mcp_session.contains("later_turn_reply_token"));
+    assert!(!mcp_session.contains("obsolete_step_two_reply"));
+
+    let mcp_exact_new = mcp_responses[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mcp_exact_new.contains("step-3"));
+    assert!(mcp_exact_new.contains("rewritten_step_three_reply"));
+    assert!(mcp_exact_new.contains("step-5"));
+    assert!(mcp_exact_new.contains("later_turn_prompt_token"));
+    assert!(mcp_exact_new.contains("step-6"));
+    assert!(mcp_exact_new.contains("later_turn_reply_token"));
+
+    let mcp_exact_old = mcp_responses[5]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mcp_exact_old.contains("No messages found"));
+
+    // 5. Verify CLI search and CLI session agree with MCP.
+    let cli_search_new = env.cli(&[
+        "search",
+        "later_turn_prompt_token",
+        "--source",
+        "antigravity",
+    ]);
+    assert!(
+        cli_search_new
+            .status
+            .success()
+    );
+    let cli_search_new_out = String::from_utf8_lossy(&cli_search_new.stdout);
+    assert!(cli_search_new_out.contains("later_turn_prompt_token"));
+    assert!(cli_search_new_out.contains("step-5"));
+
+    let cli_search_old = env.cli(&[
+        "search",
+        "obsolete_step_two_reply",
+        "--source",
+        "antigravity",
+    ]);
+    assert!(
+        cli_search_old
+            .status
+            .success()
+    );
+    assert!(String::from_utf8_lossy(&cli_search_old.stdout).contains("No results found"));
+
+    let cli_session = env.cli(&["session", session_id, "--source", "antigravity", "--full"]);
+    assert!(
+        cli_session
+            .status
+            .success()
+    );
+    let cli_session_out = String::from_utf8_lossy(&cli_session.stdout);
+    assert!(cli_session_out.contains("(5 msgs)"));
+    assert!(cli_session_out.contains("rewritten_step_three_reply"));
+    assert!(cli_session_out.contains("later_turn_prompt_token"));
+    assert!(cli_session_out.contains("later_turn_reply_token"));
+    assert!(!cli_session_out.contains("obsolete_step_two_reply"));
+}
+
+#[test]
+fn cli_and_mcp_corrupt_codex_rollout_errors_while_antigravity_fallback_remains_scoped() {
+    let env = IsolatedEnv::new();
+    let codex_session_id = "019faf9d-7ce8-70b0-be6b-3ceacc359999";
+    let codex_rollout = env
+        .codex_home
+        .join("sessions")
+        .join("rollout-codex-corrupt.jsonl");
+    let valid_codex = [
+        r#"{"timestamp":"2026-12-30T09:00:00Z","type":"session_meta","payload":{"id":"019faf9d-7ce8-70b0-be6b-3ceacc359999","cwd":"/work/codex-app"}}"#,
+        r#"{"timestamp":"2026-12-30T09:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"codex_corrupt_probe inspect database schema"}]}}"#,
+        r#"{"timestamp":"2026-12-30T09:00:02Z","type":"response_item","payload":{"type":"function_call","name":"query","namespace":"database","call_id":"call_1","arguments":"{\"sql\":\"SELECT secret_codex_tool_evidence FROM tokens\"}"}}"#,
+    ];
+    std::fs::write(&codex_rollout, valid_codex.join("\n")).unwrap();
+
+    let gemini = env
+        .home
+        .join(".gemini");
+    let ag_session_id = "ag-scoped-fallback-001";
+    let ag_transcript = write_transcript(
+        &gemini,
+        "antigravity-cli",
+        ag_session_id,
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"ag_midwrite_probe first message"}"#,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:02Z","content":"ag_midwrite_probe second message"}"#,
+        ],
+    );
+
+    // 1. Index both sources via CLI and confirm Codex tool call is readable before corruption.
+    let cli_seed = env.cli(&["search", "codex_corrupt_probe", "--source", "codex"]);
+    assert!(
+        cli_seed
+            .status
+            .success()
+    );
+    assert!(String::from_utf8_lossy(&cli_seed.stdout).contains("codex_corrupt_probe"));
+
+    let mcp_before = env.mcp_session(&[serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "get_session_messages",
+            "arguments": {
+                "source": "codex",
+                "session_id": codex_session_id,
+                "include": ["tools"],
+                "truncate_length": 0
+            }
+        }
+    })]);
+    assert!(mcp_before[0]["error"].is_null());
+    let before_text = mcp_before[0]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(before_text.contains("codex_corrupt_probe"));
+    assert!(before_text.contains("SELECT secret_codex_tool_evidence FROM tokens"));
+
+    let cli_codex_ok = env.cli(&["session", codex_session_id, "--source", "codex", "--full"]);
+    assert!(
+        cli_codex_ok
+            .status
+            .success()
+    );
+
+    // 2. Corrupt the Codex rollout by inserting a malformed JSON line before the message.
+    let corrupted_codex = [
+        valid_codex[0],
+        "{malformed codex json line",
+        valid_codex[1],
+        valid_codex[2],
+    ];
+    std::fs::write(&codex_rollout, corrupted_codex.join("\n")).unwrap();
+
+    // Also simulate a mid-write malformed Antigravity transcript in the same environment.
+    std::fs::write(
+        &ag_transcript,
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T10:00:00Z\",\"content\":\"ag_midwrite_probe first message\"}\n{bad json}\n",
+    )
+    .unwrap();
+
+    // 3. Codex must report an MCP error and nonzero CLI exit status (never silently omit tool evidence).
+    let mcp_after = env.mcp_session(&[
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_messages",
+                "arguments": {
+                    "source": "codex",
+                    "session_id": codex_session_id,
+                    "include": ["tools"],
+                    "truncate_length": 0
+                }
+            }
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "get_session_messages",
+                "arguments": {
+                    "source": "antigravity",
+                    "session_id": ag_session_id,
+                    "truncate_length": 0
+                }
+            }
+        }),
+    ]);
+
+    assert!(
+        mcp_after[0]["error"].is_object(),
+        "expected MCP error for corrupted Codex rollout, got: {}",
+        mcp_after[0]
+    );
+    assert!(
+        mcp_after[0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid JSON")
+    );
+
+    let cli_codex_err = env.cli(&["session", codex_session_id, "--source", "codex"]);
+    assert!(
+        !cli_codex_err
+            .status
+            .success(),
+        "expected nonzero CLI exit status for corrupted Codex rollout"
+    );
+
+    // 4. Meanwhile Antigravity mid-write fallback still serves both retained messages via MCP and CLI.
+    assert!(mcp_after[1]["error"].is_null());
+    let ag_mcp_text = mcp_after[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ag_mcp_text.contains("(2 msgs, from index)"));
+    assert!(ag_mcp_text.contains("ag_midwrite_probe first message"));
+    assert!(ag_mcp_text.contains("ag_midwrite_probe second message"));
+
+    let cli_ag_fallback = env.cli(&[
+        "session",
+        ag_session_id,
+        "--source",
+        "antigravity",
+        "--full",
+    ]);
+    assert!(
+        cli_ag_fallback
+            .status
+            .success()
+    );
+    let ag_cli_out = String::from_utf8_lossy(&cli_ag_fallback.stdout);
+    assert!(ag_cli_out.contains("ag_midwrite_probe first message"));
+    assert!(ag_cli_out.contains("ag_midwrite_probe second message"));
+}

@@ -1158,31 +1158,39 @@ fn view_session(
             let resolved_session_id = first
                 .session_id
                 .clone();
-            match shared::read_conversation(
-                first.source,
-                &first.source_artifact,
-                &resolved_session_id,
-                true,
-            ) {
-                Ok(entries)
-                    if first.source != shared::Source::Antigravity
-                        || entries.len() >= results.len() =>
-                {
-                    entries
+            if first.source == shared::Source::Antigravity {
+                match shared::read_conversation(
+                    first.source,
+                    &first.source_artifact,
+                    &resolved_session_id,
+                    true,
+                ) {
+                    Ok(entries)
+                        if shared::is_complete_antigravity_update(entries.len(), results.len()) =>
+                    {
+                        entries
+                    }
+                    Ok(_) | Err(_) => {
+                        eprintln!(
+                            "Warning: Antigravity transcript incomplete or unreadable, falling back to index"
+                        );
+                        return view_session_from_results(
+                            results,
+                            &resolved_session_id,
+                            truncate_length,
+                            center_on,
+                            context_before,
+                            context_after,
+                        );
+                    }
                 }
-                _ => {
-                    eprintln!(
-                        "Warning: source artifact incomplete or unreadable, falling back to index"
-                    );
-                    return view_session_from_results(
-                        results,
-                        &resolved_session_id,
-                        truncate_length,
-                        center_on,
-                        context_before,
-                        context_after,
-                    );
-                }
+            } else {
+                shared::read_conversation(
+                    first.source,
+                    &first.source_artifact,
+                    &resolved_session_id,
+                    true,
+                )?
             }
         } else {
             eprintln!(

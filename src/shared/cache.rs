@@ -292,8 +292,10 @@ impl CacheManager {
                     );
             }
             if parsed_file.source == Source::Antigravity
-                && self
-                    .antigravity_update_would_lose_history(&parsed_file.path, &primary_record_ids)
+                && !super::antigravity_parser::is_complete_antigravity_update(
+                    entry_count,
+                    self.antigravity_previous_record_count(&parsed_file.path),
+                )
             {
                 warn!(
                     "Preserving last good index for incomplete Antigravity transcript {}",
@@ -395,31 +397,18 @@ impl CacheManager {
         Ok(outcome)
     }
 
-    /// Guard Antigravity incremental updates against incomplete or temporarily
-    /// empty/truncated rewrites (both same-path rewrites and a full transcript
-    /// superseding a compact fallback). When previously indexed Antigravity
-    /// records for the same path or conversation are absent from the incoming
-    /// parse, reject the update so the last good index is preserved and the file
-    /// remains eligible for retry.
-    fn antigravity_update_would_lose_history(
-        &self,
-        path: &Path,
-        incoming_ids_by_conversation: &HashMap<String, Vec<String>>,
-    ) -> bool {
+    /// Return the highest previously indexed primary record count for an
+    /// Antigravity transcript path or its conversation (including a sibling
+    /// fallback artifact). Paired with `is_complete_antigravity_update`, this
+    /// applies the exact same completeness check during indexing and session reads.
+    fn antigravity_previous_record_count(&self, path: &Path) -> usize {
         let Ok(session_id) =
             super::antigravity_parser::AntigravityParser::session_id_from_path(path)
         else {
-            return false;
+            return 0;
         };
         let conversation_key = Source::Antigravity.conversation_key(&session_id);
-        let incoming_ids: HashSet<&str> = incoming_ids_by_conversation
-            .get(&conversation_key)
-            .map(|ids| {
-                ids.iter()
-                    .map(String::as_str)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut max_previous = 0usize;
 
         for (cached_path, cached_meta) in &self
             .metadata
@@ -429,44 +418,22 @@ impl CacheManager {
                 continue;
             }
             let same_path = cached_path == path;
-            let same_conversation = cached_meta
-                .primary_record_ids
-                .contains_key(&conversation_key)
-                || cached_meta
-                    .conversation_entry_counts
-                    .contains_key(&conversation_key)
-                || cached_meta
-                    .conversation_counts
-                    .contains_key(&conversation_key);
-            if !same_path && !same_conversation {
-                continue;
-            }
-
-            if let Some(previous_ids) = cached_meta
-                .primary_record_ids
+            let count = cached_meta
+                .conversation_entry_counts
                 .get(&conversation_key)
-                && !previous_ids.is_empty()
-            {
-                if previous_ids
-                    .iter()
-                    .any(|id| !incoming_ids.contains(id.as_str()))
-                {
-                    return true;
-                }
-            } else {
-                let previous_count = cached_meta
-                    .conversation_entry_counts
-                    .get(&conversation_key)
-                    .copied()
-                    .or_else(|| same_path.then_some(cached_meta.entry_count))
-                    .unwrap_or(0);
-                if previous_count > 0 && incoming_ids.len() < previous_count {
-                    return true;
-                }
-            }
+                .copied()
+                .or_else(|| {
+                    cached_meta
+                        .primary_record_ids
+                        .get(&conversation_key)
+                        .map(Vec::len)
+                })
+                .or_else(|| same_path.then_some(cached_meta.entry_count))
+                .unwrap_or(0);
+            max_previous = max_previous.max(count);
         }
 
-        false
+        max_previous
     }
 
     fn reconcile_moved_conversations(
@@ -492,7 +459,13 @@ impl CacheManager {
                 }
                 if source == Source::Antigravity
                     && metadata.entry_count == 0
-                    && path.parent() == replacement_path.parent()
+                    && let (Ok(old_id), Ok(new_id)) = (
+                        super::antigravity_parser::AntigravityParser::session_id_from_path(path),
+                        super::antigravity_parser::AntigravityParser::session_id_from_path(
+                            replacement_path,
+                        ),
+                    )
+                    && old_id == new_id
                 {
                     return true;
                 }
