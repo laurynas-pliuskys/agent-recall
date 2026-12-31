@@ -8,16 +8,27 @@ use std::path::{Path, PathBuf};
 
 const IMPORT_DIRECTORY: &str = "claude-web";
 
-/// Managed source directory for one-off Claude web imports.
-pub fn managed_import_dir() -> Result<PathBuf> {
+fn managed_import_path() -> Result<PathBuf> {
     let data_dir = dirs::data_local_dir()
         .or_else(dirs::data_dir)
         .ok_or_else(|| anyhow!("Could not determine a local data directory"))?;
-    let root = data_dir.join("agent-recall");
-    let imports = root.join("imports");
-    let destination = imports.join(IMPORT_DIRECTORY);
-    ensure_private_directory(&root)?;
-    ensure_private_directory(&imports)?;
+    Ok(data_dir
+        .join("agent-recall")
+        .join("imports")
+        .join(IMPORT_DIRECTORY))
+}
+
+/// Managed source directory for one-off Claude web imports.
+pub fn managed_import_dir() -> Result<PathBuf> {
+    let destination = managed_import_path()?;
+    let imports = destination
+        .parent()
+        .ok_or_else(|| anyhow!("Could not determine managed imports parent directory"))?;
+    let root = imports
+        .parent()
+        .ok_or_else(|| anyhow!("Could not determine managed storage root directory"))?;
+    ensure_private_directory(root)?;
+    ensure_private_directory(imports)?;
     ensure_private_directory(&destination)?;
     Ok(destination)
 }
@@ -43,7 +54,7 @@ pub fn import_claude_web_export(input: &Path) -> Result<Vec<PathBuf>> {
 /// Discover managed per-conversation artifacts. No user Downloads or export
 /// directories are scanned automatically.
 pub fn discover_managed_exports() -> Result<Vec<PathBuf>> {
-    let directory = managed_import_dir()?;
+    let directory = managed_import_path()?;
     if !directory.exists() {
         return Ok(Vec::new());
     }

@@ -164,10 +164,15 @@ impl SearchEngine {
         }
 
         if let Some(ref session_filter) = query.session_filter {
-            // Split on hyphens like get_session_messages - TEXT fields tokenize at hyphens
-            let segments: Vec<_> = session_filter
-                .split('-')
+            // TEXT fields tokenize on non-alphanumeric characters and lowercase.
+            let segments: Vec<String> = session_filter
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_lowercase)
                 .collect();
+            if segments.is_empty() {
+                return Ok(Vec::new());
+            }
             let segment_queries: Vec<_> = segments
                 .iter()
                 .map(|seg| {
@@ -433,6 +438,37 @@ impl SearchEngine {
         Ok(results)
     }
 
+    /// Get all messages for a source-qualified session ID, supporting exact IDs
+    /// first and falling back to unambiguous prefix matching.
+    pub fn get_session_messages_for_source(
+        &self,
+        source: Source,
+        session_id: &str,
+    ) -> Result<Vec<SearchResult>> {
+        let exact = self.get_conversation_messages(source, session_id)?;
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
+
+        let results = self.get_session_messages_matching(Some(source), session_id)?;
+        let sessions: HashSet<_> = results
+            .iter()
+            .map(|result| {
+                result
+                    .session_id
+                    .as_str()
+            })
+            .collect();
+        if sessions.len() > 1 {
+            anyhow::bail!(
+                "Ambiguous session ID prefix '{}' for source '{}'; provide a longer session ID",
+                session_id,
+                source
+            );
+        }
+        Ok(results)
+    }
+
     /// Get all messages for an exact source-qualified conversation.
     pub fn get_conversation_messages(
         &self,
@@ -475,12 +511,15 @@ impl SearchEngine {
             .reader
             .searcher();
 
-        // Use TermQuery on each UUID segment for exact matching
-        // Session IDs are UUIDs like "9e1e6a58-cd5a-4651-a9fd-c24c04cb8809"
-        // TEXT field tokenizes at hyphens, so we match all segments with AND
-        let segments: Vec<_> = session_id
-            .split('-')
+        // TEXT fields tokenize on non-alphanumeric characters and lowercase.
+        let segments: Vec<String> = session_id
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_lowercase)
             .collect();
+        if segments.is_empty() {
+            return Ok(Vec::new());
+        }
         let segment_queries: Vec<_> = segments
             .iter()
             .map(|seg| {
@@ -584,10 +623,15 @@ impl SearchEngine {
         let mut results = Vec::new();
 
         for uuid in uuids {
-            // UUID is stored as TEXT, tokenized at hyphens
-            let segments: Vec<_> = uuid
-                .split('-')
+            // UUID is stored as TEXT, tokenized on non-alphanumeric characters and lowercased.
+            let segments: Vec<String> = uuid
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_lowercase)
                 .collect();
+            if segments.is_empty() {
+                continue;
+            }
             let mut segment_queries: Vec<_> = segments
                 .iter()
                 .map(|seg| {
@@ -630,14 +674,28 @@ impl SearchEngine {
                     }
                 }
             }
+            let exact_matches: Vec<_> = matches
+                .iter()
+                .filter(|result| result.uuid == *uuid)
+                .cloned()
+                .collect();
+            if !exact_matches.is_empty() {
+                matches = exact_matches;
+            }
             let sources: std::collections::HashSet<_> = matches
                 .iter()
                 .map(|result| result.source)
                 .collect();
             if source.is_none() && sources.len() > 1 {
+                let mut source_names: Vec<_> = sources
+                    .into_iter()
+                    .map(|source| source.as_str())
+                    .collect();
+                source_names.sort_unstable();
                 anyhow::bail!(
-                    "Ambiguous message ID '{}'; select source=claude or source=codex",
-                    uuid
+                    "Ambiguous message ID '{}'; select a source: {}",
+                    uuid,
+                    source_names.join(", ")
                 );
             }
             if matches.len() > 1 {

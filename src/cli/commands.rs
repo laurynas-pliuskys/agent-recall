@@ -26,7 +26,7 @@ pub enum CliCommands {
     Search {
         /// Search query
         query: String,
-        /// Filter by source client (claude, claude-web, or codex)
+        /// Filter by source client (claude, claude-web, codex, or antigravity)
         #[arg(long)]
         source: Option<String>,
         /// Filter by project
@@ -1146,7 +1146,7 @@ fn view_session(
                 .clone(),
         )?;
         let results = if let Some(source) = source {
-            search_engine.get_conversation_messages(source, &session_id)?
+            search_engine.get_session_messages_for_source(source, &session_id)?
         } else {
             search_engine.get_session_messages(&session_id)?
         };
@@ -1155,7 +1155,12 @@ fn view_session(
                 .source_artifact
                 .exists()
         {
-            shared::read_conversation(first.source, &first.source_artifact, &session_id, true)?
+            shared::read_conversation(
+                first.source,
+                &first.source_artifact,
+                &first.session_id,
+                true,
+            )?
         } else {
             eprintln!(
                 "Warning: source artifact not found, falling back to index (content may be truncated)"
@@ -1191,12 +1196,17 @@ fn view_session(
     }
 
     // Determine window: center_on mode vs full session
-    let (window, center_idx) = if let Some(ref uuid) = center_on {
+    let (window, window_start, center_idx) = if let Some(ref uuid) = center_on {
         let idx = displayable
             .iter()
-            .position(|m| {
-                m.uuid
-                    .starts_with(uuid.as_str())
+            .position(|m| m.uuid == *uuid)
+            .or_else(|| {
+                displayable
+                    .iter()
+                    .position(|m| {
+                        m.uuid
+                            .starts_with(uuid.as_str())
+                    })
             })
             .unwrap_or_else(|| {
                 eprintln!("Warning: message {uuid} not found, showing from start");
@@ -1204,9 +1214,9 @@ fn view_session(
             });
         let start = idx.saturating_sub(context_before);
         let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], Some(idx))
+        (&displayable[start..end], start, Some(idx))
     } else {
-        (&displayable[..], None)
+        (&displayable[..], 0, None)
     };
 
     let project_path = shared::home_to_tilde(&entries[0].project_path);
@@ -1284,24 +1294,14 @@ fn view_session(
     }
     println!();
 
-    for entry in window {
+    for (offset, entry) in window
+        .iter()
+        .enumerate()
+    {
         let time = entry
             .timestamp
             .format("%H:%M:%S");
-        let marker = if center_idx.is_some()
-            && Some(&entry.uuid)
-                == center_on
-                    .as_ref()
-                    .and_then(|u| {
-                        if entry
-                            .uuid
-                            .starts_with(u.as_str())
-                        {
-                            Some(&entry.uuid)
-                        } else {
-                            None
-                        }
-                    }) {
+        let marker = if center_idx == Some(window_start + offset) {
             "»"
         } else {
             " "
@@ -1381,19 +1381,24 @@ fn view_session_from_results(
         .collect();
     let total = displayable.len();
 
-    let (window, center_idx) = if let Some(ref uuid) = center_on {
+    let (window, window_start, center_idx) = if let Some(ref uuid) = center_on {
         let idx = displayable
             .iter()
-            .position(|m| {
-                m.uuid
-                    .starts_with(uuid.as_str())
+            .position(|m| m.uuid == *uuid)
+            .or_else(|| {
+                displayable
+                    .iter()
+                    .position(|m| {
+                        m.uuid
+                            .starts_with(uuid.as_str())
+                    })
             })
             .unwrap_or(0);
         let start = idx.saturating_sub(context_before);
         let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], Some(idx))
+        (&displayable[start..end], start, Some(idx))
     } else {
-        (&displayable[..], None)
+        (&displayable[..], 0, None)
     };
 
     let project_path = results[0].project_path_display();
@@ -1426,18 +1431,14 @@ fn view_session_from_results(
     }
     println!();
 
-    for result in window {
+    for (offset, result) in window
+        .iter()
+        .enumerate()
+    {
         let time = result
             .timestamp
             .format("%H:%M:%S");
-        let marker = if center_idx.is_some()
-            && center_on
-                .as_ref()
-                .is_some_and(|u| {
-                    result
-                        .uuid
-                        .starts_with(u.as_str())
-                }) {
+        let marker = if center_idx == Some(window_start + offset) {
             "»"
         } else {
             " "
@@ -1685,5 +1686,70 @@ mod stats_tests {
     fn percentage_returns_zero_for_an_empty_scope() {
         assert_eq!(percentage(0, 0), 0.0);
         assert_eq!(percentage(1, 4), 25.0);
+    }
+
+    #[test]
+    fn cli_search_and_session_support_antigravity_source() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index_path = temp_dir
+            .path()
+            .join("index");
+        let logs_dir = temp_dir
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join("abcdef12-3456-7890-abcd-ef1234567890")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &transcript,
+            [
+                r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Verify Antigravity CLI source flag."}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:02Z","content":"CLI source filtering is active."}"#,
+                r#"{"step_index":10,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","content":"Step ten does not collide with step one."}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut indexer = shared::SearchIndexer::new(&index_path).unwrap();
+        let mut cache = CacheManager::new(&index_path).unwrap();
+        cache
+            .update_incremental(&mut indexer, vec![transcript])
+            .unwrap();
+        drop(indexer);
+
+        search_conversations(
+            &index_path,
+            SearchOpts {
+                query: "Antigravity".to_string(),
+                source: Some(shared::Source::Antigravity),
+                project: None,
+                session: None,
+                limit: 10,
+                context_before: 1,
+                context_after: 1,
+                exclude_projects: vec![],
+                exclude_patterns: vec![],
+                sort: SortOrder::Relevance,
+                after: None,
+                before: None,
+                display: DisplayOptions::default(),
+            },
+        )
+        .unwrap();
+
+        view_session(
+            &index_path,
+            "abcdef12".to_string(),
+            Some(shared::Source::Antigravity),
+            200,
+            Some("step-1".to_string()),
+            1,
+            1,
+        )
+        .unwrap();
     }
 }

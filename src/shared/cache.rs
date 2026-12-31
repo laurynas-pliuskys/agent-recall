@@ -390,7 +390,9 @@ impl CacheManager {
         incoming: &HashMap<String, usize>,
     ) -> Result<()> {
         // A session can have several live artifacts (Claude subagents and
-        // resumed Codex rollouts). Only a missing source path can be replaced.
+        // resumed Codex rollouts). Only a missing source path can be replaced,
+        // except for Antigravity which strictly selects one transcript per
+        // session (e.g. `transcript_full.jsonl` superseding `transcript.jsonl`).
         // Require all of its conversations in the replacement so a partial
         // import cannot discard unrelated retained history.
         let superseded: Vec<_> = self
@@ -398,25 +400,30 @@ impl CacheManager {
             .indexed_files
             .iter()
             .filter(|(path, metadata)| {
-                *path != replacement_path
-                    && !path.exists()
-                    && metadata.source == source
-                    && !incoming.is_empty()
-                    && {
-                        let previous: HashSet<_> = metadata
-                            .conversation_entry_counts
-                            .keys()
-                            .chain(
-                                metadata
-                                    .conversation_counts
-                                    .keys(),
-                            )
-                            .collect();
-                        !previous.is_empty()
-                            && previous
-                                .iter()
-                                .all(|conversation| incoming.contains_key(*conversation))
-                    }
+                if *path == replacement_path || metadata.source != source {
+                    return false;
+                }
+                if source == Source::Antigravity
+                    && metadata.entry_count == 0
+                    && path.parent() == replacement_path.parent()
+                {
+                    return true;
+                }
+                (!path.exists() || source == Source::Antigravity) && !incoming.is_empty() && {
+                    let previous: HashSet<_> = metadata
+                        .conversation_entry_counts
+                        .keys()
+                        .chain(
+                            metadata
+                                .conversation_counts
+                                .keys(),
+                        )
+                        .collect();
+                    !previous.is_empty()
+                        && previous
+                            .iter()
+                            .all(|conversation| incoming.contains_key(*conversation))
+                }
             })
             .map(|(path, _)| path.clone())
             .collect();
