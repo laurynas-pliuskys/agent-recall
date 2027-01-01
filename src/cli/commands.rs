@@ -26,7 +26,7 @@ pub enum CliCommands {
     Search {
         /// Search query
         query: String,
-        /// Filter by source client (claude, claude-web, or codex)
+        /// Filter by source client (claude, claude-web, codex, or antigravity)
         #[arg(long)]
         source: Option<String>,
         /// Filter by project
@@ -130,6 +130,9 @@ pub enum CliCommands {
     Summary {
         /// Session ID to summarize
         session_id: String,
+        /// Source for an otherwise ambiguous session ID
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Cache management
     Cache {
@@ -419,11 +422,19 @@ pub fn run_cli(verbose: u8, command: CliCommands) -> Result<()> {
                 ctx_after,
             )?;
         }
-        CliCommands::Summary { session_id } => {
+        CliCommands::Summary { session_id, source } => {
             let config = shared::get_config();
             let index_path = config.get_cache_dir()?;
             shared::auto_index(&index_path)?;
-            summarize_session(&index_path, session_id)?;
+            summarize_session(
+                &index_path,
+                session_id,
+                source
+                    .as_deref()
+                    .map(str::parse::<shared::Source>)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!(error))?,
+            )?;
         }
         CliCommands::Cache { action } => {
             let config = shared::get_config();
@@ -1128,6 +1139,37 @@ fn percentage(numerator: usize, denominator: usize) -> f64 {
     }
 }
 
+fn compute_session_window<'a, T, F>(
+    items: &'a [T],
+    center_on: Option<&str>,
+    context_before: usize,
+    context_after: usize,
+    get_uuid: F,
+) -> (&'a [T], usize, Option<usize>)
+where
+    F: Fn(&T) -> &str,
+{
+    let total = items.len();
+    let Some(query_uuid) = center_on else {
+        return (items, 0, None);
+    };
+    let matched_idx = items
+        .iter()
+        .position(|item| get_uuid(item) == query_uuid)
+        .or_else(|| {
+            items
+                .iter()
+                .position(|item| shared::message_id_matches(get_uuid(item), query_uuid))
+        });
+    if matched_idx.is_none() {
+        eprintln!("Warning: message {query_uuid} not found, showing from start");
+    }
+    let anchor = matched_idx.unwrap_or(0);
+    let start = anchor.saturating_sub(context_before);
+    let end = (anchor + context_after + 1).min(total);
+    (&items[start..end], start, matched_idx)
+}
+
 fn view_session(
     index_path: &Path,
     session_id: String,
@@ -1137,45 +1179,85 @@ fn view_session(
     context_before: usize,
     context_after: usize,
 ) -> Result<()> {
-    let entries = if index_path.exists() {
-        let cache = CacheManager::new(index_path)?;
-        let search_engine = SearchEngine::new(
-            index_path,
-            cache
-                .get_session_counts()
-                .clone(),
-        )?;
-        let results = if let Some(source) = source {
-            search_engine.get_conversation_messages(source, &session_id)?
-        } else {
-            search_engine.get_session_messages(&session_id)?
-        };
-        if let Some(first) = results.first()
-            && first
-                .source_artifact
-                .exists()
-        {
-            shared::read_conversation(first.source, &first.source_artifact, &session_id, true)?
-        } else {
-            eprintln!(
-                "Warning: source artifact not found, falling back to index (content may be truncated)"
-            );
-            return view_session_from_results(
-                results,
-                &session_id,
-                truncate_length,
-                center_on,
-                context_before,
-                context_after,
-            );
-        }
-    } else {
+    if !index_path.exists() {
         println!("No JSONL file or index found for session: {session_id}");
         return Ok(());
+    }
+
+    let cache = CacheManager::new(index_path)?;
+    let search_engine = SearchEngine::new(
+        index_path,
+        cache
+            .get_session_counts()
+            .clone(),
+    )?;
+    let Some(resolved) = search_engine.resolve_conversation(source, &session_id)? else {
+        return view_session_from_results(
+            Vec::new(),
+            &session_id,
+            truncate_length,
+            center_on,
+            context_before,
+            context_after,
+        );
+    };
+
+    let resolved_session_id = resolved.session_id;
+    let entries = if let Some(artifact_path) = resolved
+        .source_artifact
+        .as_ref()
+        .filter(|path| path.exists())
+    {
+        if resolved.source == shared::Source::Antigravity {
+            match shared::read_conversation(
+                resolved.source,
+                artifact_path,
+                &resolved_session_id,
+                true,
+            ) {
+                Ok(entries)
+                    if shared::is_complete_antigravity_update(
+                        entries.len(),
+                        resolved
+                            .messages
+                            .len(),
+                    ) =>
+                {
+                    entries
+                }
+                Ok(_) | Err(_) => {
+                    eprintln!(
+                        "Warning: Antigravity transcript incomplete or unreadable, falling back to index"
+                    );
+                    return view_session_from_results(
+                        resolved.messages,
+                        &resolved_session_id,
+                        truncate_length,
+                        center_on,
+                        context_before,
+                        context_after,
+                    );
+                }
+            }
+        } else {
+            shared::read_conversation(resolved.source, artifact_path, &resolved_session_id, true)?
+        }
+    } else {
+        eprintln!(
+            "Warning: source artifact not found, falling back to index (content may be truncated)"
+        );
+        return view_session_from_results(
+            resolved.messages,
+            &resolved_session_id,
+            truncate_length,
+            center_on,
+            context_before,
+            context_after,
+        );
     };
 
     if entries.is_empty() {
-        println!("No messages found for session: {session_id}");
+        println!("No messages found for session: {resolved_session_id}");
         return Ok(());
     }
 
@@ -1186,28 +1268,22 @@ fn view_session(
     let total = displayable.len();
 
     if total == 0 {
-        println!("No displayable messages for session: {session_id}");
+        println!("No displayable messages for session: {resolved_session_id}");
         return Ok(());
     }
 
     // Determine window: center_on mode vs full session
-    let (window, center_idx) = if let Some(ref uuid) = center_on {
-        let idx = displayable
-            .iter()
-            .position(|m| {
-                m.uuid
-                    .starts_with(uuid.as_str())
-            })
-            .unwrap_or_else(|| {
-                eprintln!("Warning: message {uuid} not found, showing from start");
-                0
-            });
-        let start = idx.saturating_sub(context_before);
-        let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], Some(idx))
-    } else {
-        (&displayable[..], None)
-    };
+    let (window, window_start, center_idx) = compute_session_window(
+        &displayable,
+        center_on.as_deref(),
+        context_before,
+        context_after,
+        |entry| {
+            entry
+                .uuid
+                .as_str()
+        },
+    );
 
     let project_path = shared::home_to_tilde(&entries[0].project_path);
     let time_range = format!(
@@ -1226,7 +1302,7 @@ fn view_session(
         println!(
             "📁 {} 🗒️ {} ({}/{} msgs) ⏱️ {}",
             project_path,
-            session_id,
+            resolved_session_id,
             window.len(),
             total,
             time_range
@@ -1234,7 +1310,7 @@ fn view_session(
     } else {
         println!(
             "📁 {} 🗒️ {} ({} msgs) ⏱️ {}",
-            project_path, session_id, total, time_range
+            project_path, resolved_session_id, total, time_range
         );
     }
 
@@ -1284,24 +1360,14 @@ fn view_session(
     }
     println!();
 
-    for entry in window {
+    for (offset, entry) in window
+        .iter()
+        .enumerate()
+    {
         let time = entry
             .timestamp
             .format("%H:%M:%S");
-        let marker = if center_idx.is_some()
-            && Some(&entry.uuid)
-                == center_on
-                    .as_ref()
-                    .and_then(|u| {
-                        if entry
-                            .uuid
-                            .starts_with(u.as_str())
-                        {
-                            Some(&entry.uuid)
-                        } else {
-                            None
-                        }
-                    }) {
+        let marker = if center_idx == Some(window_start + offset) {
             "»"
         } else {
             " "
@@ -1381,20 +1447,22 @@ fn view_session_from_results(
         .collect();
     let total = displayable.len();
 
-    let (window, center_idx) = if let Some(ref uuid) = center_on {
-        let idx = displayable
-            .iter()
-            .position(|m| {
-                m.uuid
-                    .starts_with(uuid.as_str())
-            })
-            .unwrap_or(0);
-        let start = idx.saturating_sub(context_before);
-        let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], Some(idx))
-    } else {
-        (&displayable[..], None)
-    };
+    if total == 0 {
+        println!("No displayable messages for session: {session_id}");
+        return Ok(());
+    }
+
+    let (window, window_start, center_idx) = compute_session_window(
+        &displayable,
+        center_on.as_deref(),
+        context_before,
+        context_after,
+        |result| {
+            result
+                .uuid
+                .as_str()
+        },
+    );
 
     let project_path = results[0].project_path_display();
     let time_range = format!(
@@ -1426,18 +1494,14 @@ fn view_session_from_results(
     }
     println!();
 
-    for result in window {
+    for (offset, result) in window
+        .iter()
+        .enumerate()
+    {
         let time = result
             .timestamp
             .format("%H:%M:%S");
-        let marker = if center_idx.is_some()
-            && center_on
-                .as_ref()
-                .is_some_and(|u| {
-                    result
-                        .uuid
-                        .starts_with(u.as_str())
-                }) {
+        let marker = if center_idx == Some(window_start + offset) {
             "»"
         } else {
             " "
@@ -1479,7 +1543,11 @@ fn view_session_from_results(
     Ok(())
 }
 
-fn summarize_session(index_path: &Path, session_id: String) -> Result<()> {
+fn summarize_session(
+    index_path: &Path,
+    session_id: String,
+    source: Option<shared::Source>,
+) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -1495,7 +1563,10 @@ fn summarize_session(index_path: &Path, session_id: String) -> Result<()> {
             .get_session_counts()
             .clone(),
     )?;
-    let mut results = search_engine.get_session_messages(&session_id)?;
+    let mut results = search_engine
+        .resolve_conversation(source, &session_id)?
+        .map(|resolved| resolved.messages)
+        .unwrap_or_default();
 
     if results.is_empty() {
         println!("No messages found for session: {session_id}");
@@ -1685,5 +1756,70 @@ mod stats_tests {
     fn percentage_returns_zero_for_an_empty_scope() {
         assert_eq!(percentage(0, 0), 0.0);
         assert_eq!(percentage(1, 4), 25.0);
+    }
+
+    #[test]
+    fn cli_search_and_session_support_antigravity_source() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let index_path = temp_dir
+            .path()
+            .join("index");
+        let logs_dir = temp_dir
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join("abcdef12-3456-7890-abcd-ef1234567890")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let transcript = logs_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &transcript,
+            [
+                r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Verify Antigravity CLI source flag."}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:02Z","content":"CLI source filtering is active."}"#,
+                r#"{"step_index":10,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","content":"Step ten does not collide with step one."}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut indexer = shared::SearchIndexer::new(&index_path).unwrap();
+        let mut cache = CacheManager::new(&index_path).unwrap();
+        cache
+            .update_incremental(&mut indexer, vec![transcript])
+            .unwrap();
+        drop(indexer);
+
+        search_conversations(
+            &index_path,
+            SearchOpts {
+                query: "Antigravity".to_string(),
+                source: Some(shared::Source::Antigravity),
+                project: None,
+                session: None,
+                limit: 10,
+                context_before: 1,
+                context_after: 1,
+                exclude_projects: vec![],
+                exclude_patterns: vec![],
+                sort: SortOrder::Relevance,
+                after: None,
+                before: None,
+                display: DisplayOptions::default(),
+            },
+        )
+        .unwrap();
+
+        view_session(
+            &index_path,
+            "abcdef12".to_string(),
+            Some(shared::Source::Antigravity),
+            200,
+            Some("step-1".to_string()),
+            1,
+            1,
+        )
+        .unwrap();
     }
 }

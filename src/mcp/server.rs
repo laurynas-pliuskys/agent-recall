@@ -214,8 +214,6 @@ impl McpServer {
             .exists()
         {
             let _indexer = crate::shared::SearchIndexer::new(&cache_dir)?;
-        } else {
-            auto_index(&cache_dir)?;
         }
 
         let cache = CacheManager::new(&cache_dir)?;
@@ -299,7 +297,7 @@ impl McpServer {
                         },
                         "source": {
                             "type": "string",
-                            "enum": ["claude", "claude-web", "codex"],
+                            "enum": ["claude", "claude-web", "codex", "antigravity"],
                             "description": "Filter by conversation source client",
                             "optional": true
                         },
@@ -441,7 +439,7 @@ impl McpServer {
                         },
                         "source": {
                             "type": "string",
-                            "enum": ["claude", "claude-web", "codex"],
+                            "enum": ["claude", "claude-web", "codex", "antigravity"],
                             "description": "Source for an otherwise ambiguous session ID",
                             "optional": true
                         },
@@ -506,7 +504,7 @@ impl McpServer {
                         },
                         "source": {
                             "type": "string",
-                            "enum": ["claude", "claude-web", "codex"],
+                            "enum": ["claude", "claude-web", "codex", "antigravity"],
                             "description": "Source for an otherwise ambiguous session ID",
                             "optional": true
                         }
@@ -527,7 +525,7 @@ impl McpServer {
                         },
                         "source": {
                             "type": "string",
-                            "enum": ["claude", "claude-web", "codex"],
+                            "enum": ["claude", "claude-web", "codex", "antigravity"],
                             "description": "Source for otherwise ambiguous message IDs",
                             "optional": true
                         },
@@ -674,7 +672,7 @@ impl McpServer {
             .cloned()
             .collect();
 
-        let cache = CacheManager::new(&config.get_cache_dir()?)?;
+        let cache = CacheManager::new(&self.cache_dir)?;
         let (stale_count, new_count) = cache.quick_health_check(&files_for_stale_check);
 
         let mut all_exclude_patterns = config
@@ -964,47 +962,71 @@ impl McpServer {
             .map(str::parse::<crate::shared::Source>)
             .transpose()
             .map_err(|error| anyhow::anyhow!(error))?;
-        let indexed_messages = if let Some(source) = source {
-            self.search_engine
-                .get_conversation_messages(source, session_id)?
-        } else {
-            self.search_engine
-                .get_session_messages(session_id)?
+        let Some(resolved) = self
+            .search_engine
+            .resolve_conversation(source, session_id)?
+        else {
+            return self.format_session_from_index(Vec::new(), session_id, &args);
         };
 
-        let artifact = indexed_messages
-            .first()
-            .and_then(|first| {
-                (!first
-                    .source_artifact
-                    .as_os_str()
-                    .is_empty())
-                .then(|| {
-                    (
-                        first.source,
-                        first
-                            .source_artifact
-                            .clone(),
-                    )
-                })
-            });
+        let artifact_source = resolved.source;
+        let resolved_session_id = resolved.session_id;
+        let mut indexed_messages = resolved.messages;
 
-        if let Some((artifact_source, artifact_path)) = artifact
-            && artifact_path.exists()
+        if let Some(artifact_path) = resolved
+            .source_artifact
+            .filter(|path| path.exists())
         {
-            self.ensure_artifact_fresh(&artifact_path)?;
+            if self.ensure_artifact_fresh(&artifact_path)? {
+                indexed_messages = self
+                    .search_engine
+                    .get_conversation_messages(artifact_source, &resolved_session_id)?;
+            }
+
+            if artifact_source == crate::shared::Source::Antigravity {
+                // Fall back to the retained index only for Antigravity when the
+                // transcript is mid-write (malformed or temporarily truncated).
+                match crate::shared::read_conversation(
+                    artifact_source,
+                    &artifact_path,
+                    &resolved_session_id,
+                    true,
+                ) {
+                    Ok(entries)
+                        if crate::shared::is_complete_antigravity_update(
+                            entries.len(),
+                            indexed_messages.len(),
+                        ) =>
+                    {
+                        return self.format_session_entries(entries, &resolved_session_id, &args);
+                    }
+                    Ok(_) | Err(_) if !indexed_messages.is_empty() => {
+                        return self.format_session_from_index(
+                            indexed_messages,
+                            &resolved_session_id,
+                            &args,
+                        );
+                    }
+                    Ok(entries) => {
+                        return self.format_session_entries(entries, &resolved_session_id, &args);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
 
             // Read the source artifact directly for full-fidelity content.
+            // Preserve native parse errors for Claude, ClaudeWeb, and Codex so
+            // missing source-backed tool evidence is never silently dropped.
             let entries = crate::shared::read_conversation(
                 artifact_source,
                 &artifact_path,
-                session_id,
+                &resolved_session_id,
                 true,
             )?;
-            return self.format_session_entries(entries, session_id, &args);
-        };
+            return self.format_session_entries(entries, &resolved_session_id, &args);
+        }
 
-        self.format_session_from_index(indexed_messages, session_id, &args)
+        self.format_session_from_index(indexed_messages, &resolved_session_id, &args)
     }
 
     fn format_session_entries(
@@ -1036,11 +1058,8 @@ impl McpServer {
             .filter(|message| {
                 include_tools
                     || !message.is_tool_record()
-                    || center_on.is_some_and(|uuid| {
-                        message
-                            .uuid
-                            .starts_with(uuid)
-                    })
+                    || center_on
+                        .is_some_and(|uuid| crate::shared::message_id_matches(&message.uuid, uuid))
             })
             .collect();
 
@@ -1056,16 +1075,22 @@ impl McpServer {
             .unwrap_or(500) as usize;
 
         let (start, end, center_idx) = if let Some(uuid) = center_on {
-            let matching: Vec<_> = messages
+            let exact: Vec<_> = messages
                 .iter()
                 .enumerate()
-                .filter_map(|(index, message)| {
-                    message
-                        .uuid
-                        .starts_with(uuid)
-                        .then_some(index)
-                })
+                .filter_map(|(index, message)| (message.uuid == uuid).then_some(index))
                 .collect();
+            let matching = if !exact.is_empty() {
+                exact
+            } else {
+                messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, message)| {
+                        crate::shared::message_id_matches(&message.uuid, uuid).then_some(index)
+                    })
+                    .collect()
+            };
             let idx = match matching.as_slice() {
                 [index] => *index,
                 [] => anyhow::bail!("Message ID '{}' was not found in this session", uuid),
@@ -1206,9 +1231,7 @@ impl McpServer {
                     && (include_tools
                         || !message.is_tool_record()
                         || center_on.is_some_and(|uuid| {
-                            message
-                                .uuid
-                                .starts_with(uuid)
+                            crate::shared::message_id_matches(&message.uuid, uuid)
                         }))
             })
             .collect();
@@ -1225,16 +1248,22 @@ impl McpServer {
             .unwrap_or(500) as usize;
 
         let (start, end, center_idx) = if let Some(uuid) = center_on {
-            let matching: Vec<_> = messages
+            let exact: Vec<_> = messages
                 .iter()
                 .enumerate()
-                .filter_map(|(index, message)| {
-                    message
-                        .uuid
-                        .starts_with(uuid)
-                        .then_some(index)
-                })
+                .filter_map(|(index, message)| (message.uuid == uuid).then_some(index))
                 .collect();
+            let matching = if !exact.is_empty() {
+                exact
+            } else {
+                messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, message)| {
+                        crate::shared::message_id_matches(&message.uuid, uuid).then_some(index)
+                    })
+                    .collect()
+            };
             let idx = match matching.as_slice() {
                 [index] => *index,
                 [] => anyhow::bail!("Message ID '{}' was not found in this session", uuid),
@@ -1359,10 +1388,14 @@ impl McpServer {
 
         // Get session stats for size estimation
         let search_engine = &self.search_engine;
-        let messages = if let Some(source) = source {
-            search_engine.get_conversation_messages(source, session_id)?
-        } else {
-            search_engine.get_session_messages(session_id)?
+        let resolved = search_engine.resolve_conversation(source, session_id)?;
+        let (target_session_id, target_source, messages) = match resolved {
+            Some(resolved) => (
+                resolved.session_id,
+                source.or(Some(resolved.source)),
+                resolved.messages,
+            ),
+            None => (session_id.to_string(), source, Vec::new()),
         };
         let msg_count = messages.len();
         let total_chars: usize = messages
@@ -1381,17 +1414,17 @@ impl McpServer {
             ""
         };
 
-        let source_arg = source
+        let source_arg = target_source
             .map(|source| format!(", source=\"{}\"", source.as_str()))
             .unwrap_or_default();
         let output = format!(
-            r#"Session {session_id}: {msg_count} messages, ~{approx_tokens} tokens{size_note}
+            r#"Session {target_session_id}: {msg_count} messages, ~{approx_tokens} tokens{size_note}
 
 Task(
   subagent_type: "general-purpose",
   model: "haiku",
-  prompt: "Summarize session {session_id}:
-1. Call get_session_messages(session_id=\"{session_id}\"{source_arg})
+  prompt: "Summarize session {target_session_id}:
+1. Call get_session_messages(session_id=\"{target_session_id}\"{source_arg})
 2. If output ends with '+more: offset=N', call again with that offset
 3. Repeat until no '+more' appears
 4. Return a concise summary: topic, key decisions, outcome"
@@ -1911,6 +1944,128 @@ mod tests {
                 .iter()
                 .any(|tool| { tool["name"] == "search_session_references" })
         );
+        for tool_name in [
+            "search_conversations",
+            "get_session_messages",
+            "summarize_session",
+            "get_messages",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == tool_name)
+                .unwrap();
+            let source_enum = tool["inputSchema"]["properties"]["source"]["enum"]
+                .as_array()
+                .unwrap();
+            assert!(
+                source_enum.contains(&serde_json::json!("antigravity")),
+                "{tool_name} must expose 'antigravity' in source enum"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_antigravity_search_session_and_message_retrieval() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cache_dir = temp_dir
+            .path()
+            .join("cache");
+        let transcript_dir = temp_dir
+            .path()
+            .join("antigravity-cli")
+            .join("brain")
+            .join("99887766-1122-3344-5566-778899aabbcc")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript = transcript_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &transcript,
+            [
+                r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"Diagnose the brix Remote Control websocket reconnect loop."}"#,
+                r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:05Z","model":"gemini-4-neon-high","content":"Inspecting the keepalive interval for Remote Control.","thinking":"HIDDEN_MCP_THINKING","tool_calls":[{"name":"run_command","args":{"CommandLine":"HIDDEN_MCP_TOOL_ARG"}}]}"#,
+                r#"{"step_index":2,"type":"GENERIC","created_at":"2026-12-30T10:00:06Z","content":"HIDDEN_MCP_TOOL_RESULT"}"#,
+                r#"{"step_index":10,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:12Z","model":"gemini-4-neon-high","content":"Raising the heartbeat timeout to 30s resolved the reconnect loop."}"#,
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+
+        let mut indexer = crate::shared::SearchIndexer::new(&cache_dir).unwrap();
+        let mut cache = CacheManager::new(&cache_dir).unwrap();
+        cache
+            .update_incremental(&mut indexer, vec![transcript])
+            .unwrap();
+        drop(indexer);
+
+        let mut server = McpServer::new_with_dir(cache_dir).unwrap();
+
+        // 1. search_conversations with source="antigravity"
+        let search_resp = server
+            .tool_search_conversations(Some(serde_json::json!({
+                "query": "websocket reconnect",
+                "source": "antigravity"
+            })))
+            .await
+            .unwrap();
+        let search_text = search_resp["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(search_text.contains("[antigravity]"));
+        assert!(search_text.contains("99887766"));
+        assert!(search_text.contains("agy --resume 99887766-1122-3344-5566-778899aabbcc"));
+        assert!(search_text.contains("step-0"));
+        assert!(!search_text.contains("HIDDEN_MCP_THINKING"));
+        assert!(!search_text.contains("HIDDEN_MCP_TOOL_ARG"));
+        assert!(!search_text.contains("HIDDEN_MCP_TOOL_RESULT"));
+
+        // 2. get_session_messages with source="antigravity", short session ID, and center_on="step-1"
+        // (must not collide with "step-10")
+        let session_resp = server
+            .tool_get_session_messages(Some(serde_json::json!({
+                "session_id": "99887766",
+                "source": "antigravity",
+                "center_on": "step-1",
+                "-C": 1
+            })))
+            .await
+            .unwrap();
+        let session_text = session_resp["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(session_text.contains("» [1]") || session_text.contains("»[1]"));
+        assert!(session_text.contains("Inspecting the keepalive interval"));
+        assert!(session_text.contains("heartbeat timeout to 30s"));
+
+        // 3. get_messages with source="antigravity" and exact session_id + step ID
+        let msg_resp = server
+            .tool_get_messages(Some(serde_json::json!({
+                "ids": ["step-10"],
+                "source": "antigravity",
+                "session_id": "99887766-1122-3344-5566-778899aabbcc"
+            })))
+            .await
+            .unwrap();
+        let msg_text = msg_resp["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(msg_text.contains("step-10"));
+        assert!(msg_text.contains("[antigravity:Assistant]"));
+        assert!(msg_text.contains("heartbeat timeout to 30s"));
+
+        // 4. summarize_session with source="antigravity"
+        let sum_resp = server
+            .tool_summarize_session(Some(serde_json::json!({
+                "session_id": "99887766-1122-3344-5566-778899aabbcc",
+                "source": "antigravity"
+            })))
+            .await
+            .unwrap();
+        let sum_text = sum_resp["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(sum_text.contains("3 messages"));
+        assert!(sum_text.contains("source=\"antigravity\""));
     }
 
     #[tokio::test]

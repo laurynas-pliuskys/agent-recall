@@ -8,11 +8,20 @@ use std::path::{Path, PathBuf};
 
 const IMPORT_DIRECTORY: &str = "claude-web";
 
-/// Managed source directory for one-off Claude web imports.
-pub fn managed_import_dir() -> Result<PathBuf> {
-    let data_dir = dirs::data_local_dir()
+fn local_data_dir() -> Result<PathBuf> {
+    dirs::data_local_dir()
         .or_else(dirs::data_dir)
-        .ok_or_else(|| anyhow!("Could not determine a local data directory"))?;
+        .ok_or_else(|| anyhow!("Could not determine a local data directory"))
+}
+
+fn managed_import_path_in(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("agent-recall")
+        .join("imports")
+        .join(IMPORT_DIRECTORY)
+}
+
+fn managed_import_dir_in(data_dir: &Path) -> Result<PathBuf> {
     let root = data_dir.join("agent-recall");
     let imports = root.join("imports");
     let destination = imports.join(IMPORT_DIRECTORY);
@@ -20,6 +29,11 @@ pub fn managed_import_dir() -> Result<PathBuf> {
     ensure_private_directory(&imports)?;
     ensure_private_directory(&destination)?;
     Ok(destination)
+}
+
+/// Managed source directory for one-off Claude web imports.
+pub fn managed_import_dir() -> Result<PathBuf> {
+    managed_import_dir_in(&local_data_dir()?)
 }
 
 /// Create or repair a directory that contains personal conversation exports.
@@ -43,10 +57,15 @@ pub fn import_claude_web_export(input: &Path) -> Result<Vec<PathBuf>> {
 /// Discover managed per-conversation artifacts. No user Downloads or export
 /// directories are scanned automatically.
 pub fn discover_managed_exports() -> Result<Vec<PathBuf>> {
-    let directory = managed_import_dir()?;
+    discover_managed_exports_in(&local_data_dir()?)
+}
+
+fn discover_managed_exports_in(data_dir: &Path) -> Result<Vec<PathBuf>> {
+    let directory = managed_import_path_in(data_dir);
     if !directory.exists() {
         return Ok(Vec::new());
     }
+    let directory = managed_import_dir_in(data_dir)?;
     let mut artifacts = std::fs::read_dir(directory)?
         .flatten()
         .map(|entry| entry.path())
@@ -149,5 +168,62 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_skips_absent_root_and_repairs_restored_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = TempDir::new().unwrap();
+        let data_dir = temporary
+            .path()
+            .join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Absent archive must not create managed directories during discovery.
+        assert!(
+            discover_managed_exports_in(&data_dir)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !data_dir
+                .join("agent-recall")
+                .exists()
+        );
+
+        // Import an export, then simulate restoring from backup with broad modes.
+        let source = temporary
+            .path()
+            .join("export.json");
+        std::fs::write(&source, r#"[{"uuid":"restored-one","chat_messages":[]}]"#).unwrap();
+        let managed = managed_import_dir_in(&data_dir).unwrap();
+        let artifacts =
+            super::super::claude_export_parser::import_export_file(&source, &managed).unwrap();
+        assert_eq!(artifacts.len(), 1);
+
+        let root = data_dir.join("agent-recall");
+        let imports = root.join("imports");
+        for dir in [&root, &imports, &managed] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::set_permissions(&artifacts[0], std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let discovered = discover_managed_exports_in(&data_dir).unwrap();
+        assert_eq!(discovered, artifacts);
+
+        for dir in [&root, &imports, &managed] {
+            assert_eq!(
+                std::fs::metadata(dir)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700,
+                "expected 0700 on {}",
+                dir.display()
+            );
+        }
     }
 }

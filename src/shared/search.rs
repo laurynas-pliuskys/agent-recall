@@ -1,16 +1,26 @@
 use super::models::{SearchQuery, SearchResult, SortOrder};
-use super::path_utils::{session_jsonl_path, short_uuid};
+use super::path_utils::{message_id_matches, session_jsonl_path, short_uuid};
 use super::source::Source;
 use super::terminal::file_hyperlink;
 use super::utils::truncate_content;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use tantivy::collector::TopDocs;
 use tantivy::query::{BooleanQuery, Occur, QueryParser, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{Index, IndexReader, ReloadPolicy, TantivyDocument, Term};
+
+/// Unambiguously resolved `(source, session_id)` identity and its retained
+/// primary-index messages.
+#[derive(Debug, Clone)]
+pub struct ResolvedConversation {
+    pub source: Source,
+    pub session_id: String,
+    pub source_artifact: Option<PathBuf>,
+    pub messages: Vec<SearchResult>,
+}
 
 /// Extract project name from a path and split into TEXT-tokenizer segments.
 /// Tantivy's default TEXT tokenizer splits on non-alphanumeric characters,
@@ -164,23 +174,28 @@ impl SearchEngine {
         }
 
         if let Some(ref session_filter) = query.session_filter {
-            // Split on hyphens like get_session_messages - TEXT fields tokenize at hyphens
-            let segments: Vec<_> = session_filter
-                .split('-')
-                .collect();
-            let segment_queries: Vec<_> = segments
-                .iter()
-                .map(|seg| {
-                    let term = Term::from_field_text(self.session_field, seg);
+            let matching = self.matching_conversations(query.source_filter, session_filter)?;
+            if matching.is_empty() {
+                return Ok(Vec::new());
+            }
+            let conversation_queries: Vec<_> = matching
+                .into_iter()
+                .map(|(source, session_id)| {
+                    let term = Term::from_field_text(
+                        self.conversation_key_field,
+                        &source.conversation_key(&session_id),
+                    );
                     (
-                        Occur::Must,
+                        Occur::Should,
                         Box::new(TermQuery::new(term, IndexRecordOption::Basic))
                             as Box<dyn tantivy::query::Query>,
                     )
                 })
                 .collect();
-            let session_query = BooleanQuery::new(segment_queries);
-            final_query_parts.push((Occur::Must, Box::new(session_query)));
+            final_query_parts.push((
+                Occur::Must,
+                Box::new(BooleanQuery::new(conversation_queries)),
+            ));
         }
 
         if let Some(ref source_filter) = query.source_filter {
@@ -411,26 +426,176 @@ impl SearchEngine {
         Ok(results_with_context)
     }
 
-    /// Get all messages for a session
-    pub fn get_session_messages(&self, session_id: &str) -> Result<Vec<SearchResult>> {
-        let results = self.get_session_messages_matching(None, session_id)?;
-        let sources: std::collections::HashSet<_> = results
+    /// List all live `(source, session_id)` conversations whose session ID starts
+    /// with `session_prefix` (optionally restricted to `source`).
+    fn matching_conversations(
+        &self,
+        source: Option<Source>,
+        session_prefix: &str,
+    ) -> Result<Vec<(Source, String)>> {
+        if session_prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let searcher = self
+            .reader
+            .searcher();
+        let mut matches: BTreeMap<(&'static str, String), Source> = BTreeMap::new();
+
+        for segment in searcher.segment_readers() {
+            let Some(conversation_keys) = segment
+                .fast_fields()
+                .str("conversation_key")?
+            else {
+                continue;
+            };
+            let mut seen_ords = HashSet::new();
+            let mut raw_key = String::new();
+
+            for doc_id in segment.doc_ids_alive() {
+                let Some(ord) = conversation_keys
+                    .ords()
+                    .first(doc_id)
+                else {
+                    continue;
+                };
+                if !seen_ords.insert(ord) {
+                    continue;
+                }
+                raw_key.clear();
+                if !conversation_keys.ord_to_str(ord, &mut raw_key)? {
+                    continue;
+                }
+                let Some((source_str, candidate_session_id)) = raw_key.split_once('\0') else {
+                    continue;
+                };
+                let Ok(candidate_source) = source_str.parse::<Source>() else {
+                    continue;
+                };
+                if source.is_some_and(|expected| candidate_source != expected) {
+                    continue;
+                }
+                if candidate_session_id.starts_with(session_prefix) {
+                    matches.insert(
+                        (candidate_source.as_str(), candidate_session_id.to_string()),
+                        candidate_source,
+                    );
+                }
+            }
+        }
+
+        Ok(matches
+            .into_iter()
+            .map(|((_, candidate_id), candidate_source)| (candidate_source, candidate_id))
+            .collect())
+    }
+
+    /// Resolve a unique `(source, session_id)` before reading a source artifact
+    /// or falling back to retained index records. Exact session IDs win over
+    /// longer prefix matches; ambiguous exact or prefix matches return an error.
+    pub fn resolve_conversation_id(
+        &self,
+        source: Option<Source>,
+        session_id: &str,
+    ) -> Result<Option<(Source, String)>> {
+        let matches = self.matching_conversations(source, session_id)?;
+        if matches.is_empty() {
+            return Ok(None);
+        }
+
+        let exact: Vec<(Source, String)> = matches
             .iter()
-            .map(|result| result.source)
+            .filter(|(_, candidate_id)| candidate_id == session_id)
+            .cloned()
             .collect();
-        if sources.len() > 1 {
-            let mut source_names: Vec<_> = sources
-                .into_iter()
-                .map(|source| source.as_str())
-                .collect();
-            source_names.sort_unstable();
+        let candidates = if !exact.is_empty() { exact } else { matches };
+
+        if let [(resolved_source, resolved_id)] = candidates.as_slice() {
+            return Ok(Some((*resolved_source, resolved_id.clone())));
+        }
+
+        let mut source_names: Vec<&str> = candidates
+            .iter()
+            .map(|(candidate_source, _)| candidate_source.as_str())
+            .collect();
+        source_names.sort_unstable();
+        source_names.dedup();
+
+        if source.is_none() && source_names.len() > 1 {
             anyhow::bail!(
                 "Ambiguous session ID '{}'; select a source: {}",
                 session_id,
                 source_names.join(", ")
             );
         }
-        Ok(results)
+
+        let matched_source = source
+            .map(|selected| selected.as_str())
+            .or_else(|| {
+                source_names
+                    .first()
+                    .copied()
+            })
+            .unwrap_or("unknown");
+        anyhow::bail!(
+            "Ambiguous session ID prefix '{}' for source '{}'; provide a longer session ID",
+            session_id,
+            matched_source
+        )
+    }
+
+    /// Resolve a unique `(source, session_id)` and fetch its indexed messages.
+    pub fn resolve_conversation(
+        &self,
+        source: Option<Source>,
+        session_id: &str,
+    ) -> Result<Option<ResolvedConversation>> {
+        let Some((resolved_source, resolved_session_id)) =
+            self.resolve_conversation_id(source, session_id)?
+        else {
+            return Ok(None);
+        };
+        let messages = self.get_conversation_messages(resolved_source, &resolved_session_id)?;
+        let source_artifact = messages
+            .first()
+            .map(|first| {
+                first
+                    .source_artifact
+                    .clone()
+            })
+            .filter(|path| {
+                !path
+                    .as_os_str()
+                    .is_empty()
+            });
+        Ok(Some(ResolvedConversation {
+            source: resolved_source,
+            session_id: resolved_session_id,
+            source_artifact,
+            messages,
+        }))
+    }
+
+    /// Get all messages for an unqualified session ID (exact match preferred,
+    /// otherwise unambiguous prefix match).
+    pub fn get_session_messages(&self, session_id: &str) -> Result<Vec<SearchResult>> {
+        Ok(self
+            .resolve_conversation(None, session_id)?
+            .map(|resolved| resolved.messages)
+            .unwrap_or_default())
+    }
+
+    /// Get all messages for a source-qualified session ID, supporting exact IDs
+    /// first and falling back to unambiguous prefix matching.
+    pub fn get_session_messages_for_source(
+        &self,
+        source: Source,
+        session_id: &str,
+    ) -> Result<Vec<SearchResult>> {
+        Ok(self
+            .resolve_conversation(Some(source), session_id)?
+            .map(|resolved| resolved.messages)
+            .unwrap_or_default())
     }
 
     /// Get all messages for an exact source-qualified conversation.
@@ -463,72 +628,6 @@ impl SearchEngine {
             }
         }
         results.sort_by_key(|result| result.sequence_num);
-        Ok(results)
-    }
-
-    fn get_session_messages_matching(
-        &self,
-        source: Option<Source>,
-        session_id: &str,
-    ) -> Result<Vec<SearchResult>> {
-        let searcher = self
-            .reader
-            .searcher();
-
-        // Use TermQuery on each UUID segment for exact matching
-        // Session IDs are UUIDs like "9e1e6a58-cd5a-4651-a9fd-c24c04cb8809"
-        // TEXT field tokenizes at hyphens, so we match all segments with AND
-        let segments: Vec<_> = session_id
-            .split('-')
-            .collect();
-        let segment_queries: Vec<_> = segments
-            .iter()
-            .map(|seg| {
-                let term = Term::from_field_text(self.session_field, seg);
-                (
-                    Occur::Must,
-                    Box::new(TermQuery::new(term, IndexRecordOption::Basic))
-                        as Box<dyn tantivy::query::Query>,
-                )
-            })
-            .collect();
-        let mut query_parts = segment_queries;
-        if let Some(source) = source {
-            query_parts.push((
-                Occur::Must,
-                Box::new(TermQuery::new(
-                    Term::from_field_text(self.source_field, source.as_str()),
-                    IndexRecordOption::Basic,
-                )),
-            ));
-        }
-        let query = BooleanQuery::new(query_parts);
-
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(MAX_SESSION_MESSAGES))?;
-
-        let mut results = Vec::new();
-        let mut seen = HashSet::new();
-        for (score, doc_address) in top_docs {
-            let result = self.doc_to_result(&searcher.doc(doc_address)?, score, "")?;
-            // Filter to session_id match - support prefix matching for short IDs
-            if (result.session_id == session_id
-                || result
-                    .session_id
-                    .starts_with(session_id))
-                && source.is_none_or(|expected| result.source == expected)
-                && seen.insert(
-                    result
-                        .source
-                        .doc_key(&result.session_id, &result.uuid),
-                )
-            {
-                results.push(result);
-            }
-        }
-
-        // Sort by sequence number
-        results.sort_by_key(|r| r.sequence_num);
-
         Ok(results)
     }
 
@@ -584,10 +683,15 @@ impl SearchEngine {
         let mut results = Vec::new();
 
         for uuid in uuids {
-            // UUID is stored as TEXT, tokenized at hyphens
-            let segments: Vec<_> = uuid
-                .split('-')
+            // UUID is stored as TEXT, tokenized on non-alphanumeric characters and lowercased.
+            let segments: Vec<String> = uuid
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_lowercase)
                 .collect();
+            if segments.is_empty() {
+                continue;
+            }
             let mut segment_queries: Vec<_> = segments
                 .iter()
                 .map(|seg| {
@@ -617,11 +721,7 @@ impl SearchEngine {
             for (score, doc_address) in top_docs {
                 let result = self.doc_to_result(&searcher.doc(doc_address)?, score, "")?;
                 // Exact match or prefix match
-                if result.uuid == *uuid
-                    || result
-                        .uuid
-                        .starts_with(uuid)
-                {
+                if message_id_matches(&result.uuid, uuid) {
                     let key = result
                         .source
                         .doc_key(&result.session_id, &result.uuid);
@@ -630,14 +730,28 @@ impl SearchEngine {
                     }
                 }
             }
+            let exact_matches: Vec<_> = matches
+                .iter()
+                .filter(|result| result.uuid == *uuid)
+                .cloned()
+                .collect();
+            if !exact_matches.is_empty() {
+                matches = exact_matches;
+            }
             let sources: std::collections::HashSet<_> = matches
                 .iter()
                 .map(|result| result.source)
                 .collect();
             if source.is_none() && sources.len() > 1 {
+                let mut source_names: Vec<_> = sources
+                    .into_iter()
+                    .map(|source| source.as_str())
+                    .collect();
+                source_names.sort_unstable();
                 anyhow::bail!(
-                    "Ambiguous message ID '{}'; select source=claude or source=codex",
-                    uuid
+                    "Ambiguous message ID '{}'; select a source: {}",
+                    uuid,
+                    source_names.join(", ")
                 );
             }
             if matches.len() > 1 {
@@ -1820,6 +1934,101 @@ mod tests {
             messages.len(),
             0,
             "Should find no messages for wrong prefix"
+        );
+    }
+
+    #[test]
+    fn resolve_conversation_rejects_ambiguous_prefixes_and_prefers_exact_ids() {
+        let temp_dir = TempDir::new().unwrap();
+        let index_path = temp_dir.path();
+
+        let mut codex_a = make_entry(
+            "msg_a",
+            "019faf9d-1111-70b0-be6b-3ceacc350001",
+            MessageType::User,
+            "Codex session A",
+            0,
+        );
+        codex_a.source = Source::Codex;
+
+        let mut codex_b = make_entry(
+            "msg_b",
+            "019faf9d-2222-70b0-be6b-3ceacc350002",
+            MessageType::User,
+            "Codex session B",
+            0,
+        );
+        codex_b.source = Source::Codex;
+
+        let exact_short = make_entry(
+            "uuid-exact",
+            "sess-short",
+            MessageType::User,
+            "Exact short session",
+            0,
+        );
+        let mut extended_short = make_entry(
+            "uuid-extended",
+            "sess-short-extended",
+            MessageType::User,
+            "Extended prefix session",
+            0,
+        );
+        extended_short.source = Source::Codex;
+
+        let mut indexer = SearchIndexer::new(index_path).unwrap();
+        indexer
+            .index_conversations(vec![codex_a, codex_b, exact_short, extended_short])
+            .unwrap();
+        indexer
+            .commit()
+            .unwrap();
+        drop(indexer);
+
+        let engine = SearchEngine::new(index_path, HashMap::new()).unwrap();
+
+        // Unqualified 8-char prefix colliding across two Codex sessions must fail
+        let err_unqualified = engine
+            .resolve_conversation(None, "019faf9d")
+            .unwrap_err()
+            .to_string();
+        assert!(err_unqualified.contains("Ambiguous session ID prefix '019faf9d'"));
+        assert!(err_unqualified.contains("codex"));
+
+        // Source-qualified 8-char prefix must also fail
+        let err_qualified = engine
+            .resolve_conversation(Some(Source::Codex), "019faf9d")
+            .unwrap_err()
+            .to_string();
+        assert!(err_qualified.contains("Ambiguous session ID prefix '019faf9d'"));
+
+        // Unique mid-segment prefix resolves cleanly even without `--source`
+        let resolved_b = engine
+            .resolve_conversation(None, "019faf9d-22")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_b.source, Source::Codex);
+        assert_eq!(
+            resolved_b.session_id,
+            "019faf9d-2222-70b0-be6b-3ceacc350002"
+        );
+        assert_eq!(resolved_b.messages[0].content, "Codex session B");
+
+        // Exact ID wins over longer prefix match even across sources
+        let resolved_exact = engine
+            .resolve_conversation(None, "sess-short")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved_exact.source, Source::Claude);
+        assert_eq!(resolved_exact.session_id, "sess-short");
+        assert_eq!(resolved_exact.messages[0].content, "Exact short session");
+
+        // Empty session ID returns None rather than matching everything
+        assert!(
+            engine
+                .resolve_conversation(None, "")
+                .unwrap()
+                .is_none()
         );
     }
 

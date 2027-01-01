@@ -291,6 +291,21 @@ impl CacheManager {
                             .clone(),
                     );
             }
+            if parsed_file.source == Source::Antigravity
+                && !super::antigravity_parser::is_complete_antigravity_update(
+                    entry_count,
+                    self.antigravity_previous_record_count(&parsed_file.path),
+                )
+            {
+                warn!(
+                    "Preserving last good index for incomplete Antigravity transcript {}",
+                    parsed_file
+                        .path
+                        .display()
+                );
+                outcome.parse_failures += 1;
+                continue;
+            }
             self.reconcile_moved_conversations(
                 indexer,
                 parsed_file.source,
@@ -382,6 +397,45 @@ impl CacheManager {
         Ok(outcome)
     }
 
+    /// Return the highest previously indexed primary record count for an
+    /// Antigravity transcript path or its conversation (including a sibling
+    /// fallback artifact). Paired with `is_complete_antigravity_update`, this
+    /// applies the exact same completeness check during indexing and session reads.
+    fn antigravity_previous_record_count(&self, path: &Path) -> usize {
+        let Ok(session_id) =
+            super::antigravity_parser::AntigravityParser::session_id_from_path(path)
+        else {
+            return 0;
+        };
+        let conversation_key = Source::Antigravity.conversation_key(&session_id);
+        let mut max_previous = 0usize;
+
+        for (cached_path, cached_meta) in &self
+            .metadata
+            .indexed_files
+        {
+            if cached_meta.source != Source::Antigravity {
+                continue;
+            }
+            let same_path = cached_path == path;
+            let count = cached_meta
+                .conversation_entry_counts
+                .get(&conversation_key)
+                .copied()
+                .or_else(|| {
+                    cached_meta
+                        .primary_record_ids
+                        .get(&conversation_key)
+                        .map(Vec::len)
+                })
+                .or_else(|| same_path.then_some(cached_meta.entry_count))
+                .unwrap_or(0);
+            max_previous = max_previous.max(count);
+        }
+
+        max_previous
+    }
+
     fn reconcile_moved_conversations(
         &mut self,
         indexer: &mut SearchIndexer,
@@ -390,7 +444,9 @@ impl CacheManager {
         incoming: &HashMap<String, usize>,
     ) -> Result<()> {
         // A session can have several live artifacts (Claude subagents and
-        // resumed Codex rollouts). Only a missing source path can be replaced.
+        // resumed Codex rollouts). Only a missing source path can be replaced,
+        // except for Antigravity which strictly selects one transcript per
+        // session (e.g. `transcript_full.jsonl` superseding `transcript.jsonl`).
         // Require all of its conversations in the replacement so a partial
         // import cannot discard unrelated retained history.
         let superseded: Vec<_> = self
@@ -398,25 +454,36 @@ impl CacheManager {
             .indexed_files
             .iter()
             .filter(|(path, metadata)| {
-                *path != replacement_path
-                    && !path.exists()
-                    && metadata.source == source
-                    && !incoming.is_empty()
-                    && {
-                        let previous: HashSet<_> = metadata
-                            .conversation_entry_counts
-                            .keys()
-                            .chain(
-                                metadata
-                                    .conversation_counts
-                                    .keys(),
-                            )
-                            .collect();
-                        !previous.is_empty()
-                            && previous
-                                .iter()
-                                .all(|conversation| incoming.contains_key(*conversation))
-                    }
+                if *path == replacement_path || metadata.source != source {
+                    return false;
+                }
+                if source == Source::Antigravity
+                    && metadata.entry_count == 0
+                    && let (Ok(old_id), Ok(new_id)) = (
+                        super::antigravity_parser::AntigravityParser::session_id_from_path(path),
+                        super::antigravity_parser::AntigravityParser::session_id_from_path(
+                            replacement_path,
+                        ),
+                    )
+                    && old_id == new_id
+                {
+                    return true;
+                }
+                (!path.exists() || source == Source::Antigravity) && !incoming.is_empty() && {
+                    let previous: HashSet<_> = metadata
+                        .conversation_entry_counts
+                        .keys()
+                        .chain(
+                            metadata
+                                .conversation_counts
+                                .keys(),
+                        )
+                        .collect();
+                    !previous.is_empty()
+                        && previous
+                            .iter()
+                            .all(|conversation| incoming.contains_key(*conversation))
+                }
             })
             .map(|(path, _)| path.clone())
             .collect();

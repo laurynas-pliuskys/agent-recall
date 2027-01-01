@@ -1,3 +1,4 @@
+pub mod antigravity_parser;
 pub mod cache;
 pub mod claude_export_parser;
 pub mod claude_web_import;
@@ -15,6 +16,7 @@ pub mod source;
 pub mod terminal;
 pub mod utils;
 
+pub use antigravity_parser::*;
 pub use cache::*;
 pub use claude_web_import::*;
 pub use codex_parser::*;

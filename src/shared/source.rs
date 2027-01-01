@@ -15,6 +15,7 @@ pub enum Source {
     #[serde(rename = "claude-web", alias = "claudeweb")]
     ClaudeWeb,
     Codex,
+    Antigravity,
 }
 
 impl Source {
@@ -23,6 +24,7 @@ impl Source {
             Source::Claude => "claude",
             Source::ClaudeWeb => "claude-web",
             Source::Codex => "codex",
+            Source::Antigravity => "antigravity",
         }
     }
 
@@ -31,6 +33,7 @@ impl Source {
             Source::Claude => "Claude Code",
             Source::ClaudeWeb => "Claude web export",
             Source::Codex => "Codex",
+            Source::Antigravity => "Antigravity",
         }
     }
 
@@ -39,6 +42,7 @@ impl Source {
             Source::Claude => format!("claude --resume {}", session_id),
             Source::ClaudeWeb => "Claude web export (no native resume command)".to_string(),
             Source::Codex => format!("codex resume {}", session_id),
+            Source::Antigravity => format!("agy --resume {}", session_id),
         }
     }
 
@@ -81,6 +85,7 @@ pub trait ConversationSource: Sync {
 struct ClaudeSource;
 struct ClaudeWebSource;
 struct CodexSource;
+struct AntigravitySource;
 
 impl ConversationSource for ClaudeSource {
     fn source(&self) -> Source {
@@ -158,20 +163,45 @@ impl ConversationSource for CodexSource {
     }
 }
 
+impl ConversationSource for AntigravitySource {
+    fn source(&self) -> Source {
+        Source::Antigravity
+    }
+
+    fn parser_version(&self) -> u32 {
+        1
+    }
+
+    fn discover(&self) -> Result<Vec<PathBuf>> {
+        super::path_utils::discover_antigravity_jsonl_files()
+    }
+
+    fn parse(&self, path: &Path, _full_content: bool) -> Result<Vec<ConversationEntry>> {
+        super::antigravity_parser::AntigravityParser::new().parse_file(path)
+    }
+}
+
 static CLAUDE_SOURCE: ClaudeSource = ClaudeSource;
 static CLAUDE_WEB_SOURCE: ClaudeWebSource = ClaudeWebSource;
 static CODEX_SOURCE: CodexSource = CodexSource;
+static ANTIGRAVITY_SOURCE: AntigravitySource = AntigravitySource;
 
 pub fn conversation_source(source: Source) -> &'static dyn ConversationSource {
     match source {
         Source::Claude => &CLAUDE_SOURCE,
         Source::ClaudeWeb => &CLAUDE_WEB_SOURCE,
         Source::Codex => &CODEX_SOURCE,
+        Source::Antigravity => &ANTIGRAVITY_SOURCE,
     }
 }
 
-pub fn conversation_sources() -> [&'static dyn ConversationSource; 3] {
-    [&CLAUDE_SOURCE, &CLAUDE_WEB_SOURCE, &CODEX_SOURCE]
+pub fn conversation_sources() -> [&'static dyn ConversationSource; 4] {
+    [
+        &CLAUDE_SOURCE,
+        &CLAUDE_WEB_SOURCE,
+        &CODEX_SOURCE,
+        &ANTIGRAVITY_SOURCE,
+    ]
 }
 
 /// Read one source-qualified conversation from its source artifact. This
@@ -207,8 +237,9 @@ impl FromStr for Source {
             "claude" => Ok(Source::Claude),
             "claude-web" => Ok(Source::ClaudeWeb),
             "codex" => Ok(Source::Codex),
+            "antigravity" => Ok(Source::Antigravity),
             other => Err(format!(
-                "Unknown source: '{}'. Expected 'claude', 'claude-web', or 'codex'.",
+                "Unknown source: '{}'. Expected 'claude', 'claude-web', 'codex', or 'antigravity'.",
                 other
             )),
         }
@@ -224,10 +255,20 @@ mod tests {
         assert_eq!(Source::Claude.as_str(), "claude");
         assert_eq!(Source::ClaudeWeb.as_str(), "claude-web");
         assert_eq!(Source::Codex.as_str(), "codex");
+        assert_eq!(Source::Antigravity.as_str(), "antigravity");
 
         assert_eq!("claude".parse::<Source>(), Ok(Source::Claude));
         assert_eq!("claude-web".parse::<Source>(), Ok(Source::ClaudeWeb));
         assert_eq!("Codex".parse::<Source>(), Ok(Source::Codex));
+        assert_eq!("Antigravity".parse::<Source>(), Ok(Source::Antigravity));
+        assert_eq!(
+            serde_json::to_string(&Source::Antigravity).unwrap(),
+            "\"antigravity\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Source>("\"antigravity\"").unwrap(),
+            Source::Antigravity
+        );
         assert_eq!(
             serde_json::to_string(&Source::ClaudeWeb).unwrap(),
             "\"claude-web\""
@@ -254,6 +295,10 @@ mod tests {
             "Claude web export (no native resume command)"
         );
         assert_eq!(Source::Codex.resume_hint("xyz-789"), "codex resume xyz-789");
+        assert_eq!(
+            Source::Antigravity.resume_hint("ag-456"),
+            "agy --resume ag-456"
+        );
     }
 
     #[test]
