@@ -962,38 +962,26 @@ impl McpServer {
             .map(str::parse::<crate::shared::Source>)
             .transpose()
             .map_err(|error| anyhow::anyhow!(error))?;
-        let indexed_messages = if let Some(source) = source {
-            self.search_engine
-                .get_session_messages_for_source(source, session_id)?
-        } else {
-            self.search_engine
-                .get_session_messages(session_id)?
+        let Some(resolved) = self
+            .search_engine
+            .resolve_conversation(source, session_id)?
+        else {
+            return self.format_session_from_index(Vec::new(), session_id, &args);
         };
 
-        let artifact = indexed_messages
-            .first()
-            .and_then(|first| {
-                (!first
-                    .source_artifact
-                    .as_os_str()
-                    .is_empty())
-                .then(|| {
-                    (
-                        first.source,
-                        first
-                            .source_artifact
-                            .clone(),
-                        first
-                            .session_id
-                            .clone(),
-                    )
-                })
-            });
+        let artifact_source = resolved.source;
+        let resolved_session_id = resolved.session_id;
+        let mut indexed_messages = resolved.messages;
 
-        if let Some((artifact_source, artifact_path, resolved_session_id)) = artifact
-            && artifact_path.exists()
+        if let Some(artifact_path) = resolved
+            .source_artifact
+            .filter(|path| path.exists())
         {
-            self.ensure_artifact_fresh(&artifact_path)?;
+            if self.ensure_artifact_fresh(&artifact_path)? {
+                indexed_messages = self
+                    .search_engine
+                    .get_conversation_messages(artifact_source, &resolved_session_id)?;
+            }
 
             if artifact_source == crate::shared::Source::Antigravity {
                 // Fall back to the retained index only for Antigravity when the
@@ -1036,9 +1024,9 @@ impl McpServer {
                 true,
             )?;
             return self.format_session_entries(entries, &resolved_session_id, &args);
-        };
+        }
 
-        self.format_session_from_index(indexed_messages, session_id, &args)
+        self.format_session_from_index(indexed_messages, &resolved_session_id, &args)
     }
 
     fn format_session_entries(
@@ -1070,11 +1058,8 @@ impl McpServer {
             .filter(|message| {
                 include_tools
                     || !message.is_tool_record()
-                    || center_on.is_some_and(|uuid| {
-                        message
-                            .uuid
-                            .starts_with(uuid)
-                    })
+                    || center_on
+                        .is_some_and(|uuid| crate::shared::message_id_matches(&message.uuid, uuid))
             })
             .collect();
 
@@ -1102,10 +1087,7 @@ impl McpServer {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, message)| {
-                        message
-                            .uuid
-                            .starts_with(uuid)
-                            .then_some(index)
+                        crate::shared::message_id_matches(&message.uuid, uuid).then_some(index)
                     })
                     .collect()
             };
@@ -1249,9 +1231,7 @@ impl McpServer {
                     && (include_tools
                         || !message.is_tool_record()
                         || center_on.is_some_and(|uuid| {
-                            message
-                                .uuid
-                                .starts_with(uuid)
+                            crate::shared::message_id_matches(&message.uuid, uuid)
                         }))
             })
             .collect();
@@ -1280,10 +1260,7 @@ impl McpServer {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, message)| {
-                        message
-                            .uuid
-                            .starts_with(uuid)
-                            .then_some(index)
+                        crate::shared::message_id_matches(&message.uuid, uuid).then_some(index)
                     })
                     .collect()
             };
@@ -1411,10 +1388,14 @@ impl McpServer {
 
         // Get session stats for size estimation
         let search_engine = &self.search_engine;
-        let messages = if let Some(source) = source {
-            search_engine.get_session_messages_for_source(source, session_id)?
-        } else {
-            search_engine.get_session_messages(session_id)?
+        let resolved = search_engine.resolve_conversation(source, session_id)?;
+        let (target_session_id, target_source, messages) = match resolved {
+            Some(resolved) => (
+                resolved.session_id,
+                source.or(Some(resolved.source)),
+                resolved.messages,
+            ),
+            None => (session_id.to_string(), source, Vec::new()),
         };
         let msg_count = messages.len();
         let total_chars: usize = messages
@@ -1433,17 +1414,17 @@ impl McpServer {
             ""
         };
 
-        let source_arg = source
+        let source_arg = target_source
             .map(|source| format!(", source=\"{}\"", source.as_str()))
             .unwrap_or_default();
         let output = format!(
-            r#"Session {session_id}: {msg_count} messages, ~{approx_tokens} tokens{size_note}
+            r#"Session {target_session_id}: {msg_count} messages, ~{approx_tokens} tokens{size_note}
 
 Task(
   subagent_type: "general-purpose",
   model: "haiku",
-  prompt: "Summarize session {session_id}:
-1. Call get_session_messages(session_id=\"{session_id}\"{source_arg})
+  prompt: "Summarize session {target_session_id}:
+1. Call get_session_messages(session_id=\"{target_session_id}\"{source_arg})
 2. If output ends with '+more: offset=N', call again with that offset
 3. Repeat until no '+more' appears
 4. Return a concise summary: topic, key decisions, outcome"

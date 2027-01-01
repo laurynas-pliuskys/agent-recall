@@ -12,6 +12,10 @@ use strip_ansi_escapes::strip_str;
 /// Preserves the last good index during interrupted/truncated writes (such as
 /// temporarily empty files or truncated prefixes) while allowing completed
 /// rewrites — including changed step IDs — to replace prior records cleanly.
+///
+/// Limitation: because this conservative check compares indexable record counts,
+/// a completed rewrite with fewer indexable messages than previously indexed
+/// stays pending/stale until it reaches at least `previous_count` messages.
 pub fn is_complete_antigravity_update(incoming_count: usize, previous_count: usize) -> bool {
     previous_count == 0 || incoming_count >= previous_count
 }

@@ -12,8 +12,28 @@ pub fn short_uuid(uuid: &str) -> &str {
     if uuid.contains('_') || uuid.starts_with("step-") {
         uuid
     } else {
-        &uuid[..8.min(uuid.len())]
+        match uuid
+            .char_indices()
+            .nth(8)
+        {
+            Some((byte_idx, _)) => &uuid[..byte_idx],
+            None => uuid,
+        }
     }
+}
+
+/// Match a stored message UUID against a caller-supplied query ID.
+/// Exact matches always succeed. Prefix matching is enabled for compactable IDs
+/// and disabled for decimal-indexed `step-<N>` IDs (so `step-1` never matches `step-10`)
+/// and empty queries.
+pub fn message_id_matches(stored_uuid: &str, query_uuid: &str) -> bool {
+    if query_uuid.is_empty() {
+        return false;
+    }
+    if stored_uuid == query_uuid {
+        return true;
+    }
+    !query_uuid.starts_with("step-") && stored_uuid.starts_with(query_uuid)
 }
 
 /// Replace home directory with ~ for display
@@ -409,8 +429,21 @@ mod tests {
         );
         assert_eq!(short_uuid("step-0"), "step-0");
         assert_eq!(short_uuid("step-123456"), "step-123456");
+        assert_eq!(short_uuid("café-session-1234"), "café-ses");
         assert_eq!(short_uuid("abc"), "abc");
         assert_eq!(short_uuid(""), "");
+    }
+
+    #[test]
+    fn test_message_id_matches() {
+        assert!(message_id_matches("12345678-abcd-efgh", "12345678"));
+        assert!(message_id_matches(
+            "12345678-abcd-efgh",
+            "12345678-abcd-efgh"
+        ));
+        assert!(message_id_matches("step-1", "step-1"));
+        assert!(!message_id_matches("step-10", "step-1"));
+        assert!(!message_id_matches("12345678-abcd-efgh", ""));
     }
 
     #[test]

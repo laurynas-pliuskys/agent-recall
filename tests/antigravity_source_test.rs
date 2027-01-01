@@ -1338,3 +1338,481 @@ fn cli_and_mcp_corrupt_codex_rollout_errors_while_antigravity_fallback_remains_s
     assert!(ag_cli_out.contains("ag_midwrite_probe first message"));
     assert!(ag_cli_out.contains("ag_midwrite_probe second message"));
 }
+
+#[test]
+fn cli_and_mcp_ambiguous_and_unique_short_session_ids_with_and_without_files() {
+    let env = IsolatedEnv::new();
+
+    let codex_id_a = "019faf9d-1111-70b0-be6b-3ceacc350001";
+    let codex_id_b = "019faf9d-2222-70b0-be6b-3ceacc350002";
+    let codex_id_unique = "019fb000-3333-70b0-be6b-3ceacc350003";
+    let codex_id_extended = "exact888-extended-70b0-be6b-3ceacc350004";
+
+    let rollout_a = env
+        .codex_home
+        .join("sessions")
+        .join("rollout-a.jsonl");
+    std::fs::write(
+        &rollout_a,
+        [
+            r#"{"timestamp":"2026-12-30T09:00:00Z","type":"session_meta","payload":{"id":"019faf9d-1111-70b0-be6b-3ceacc350001","cwd":"/work/alpha"}}"#,
+            r#"{"timestamp":"2026-12-30T09:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"CODEX_ALPHA_SESSION_BODY shared_index_seed"}]}}"#,
+            r#"{"timestamp":"2026-12-30T09:00:02Z","type":"response_item","payload":{"type":"function_call","name":"query","namespace":"db","call_id":"call_alpha","arguments":"{\"sql\":\"SELECT alpha_tool_only\"}"}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let rollout_b = env
+        .codex_home
+        .join("sessions")
+        .join("rollout-b.jsonl");
+    std::fs::write(
+        &rollout_b,
+        [
+            r#"{"timestamp":"2026-12-30T09:01:00Z","type":"session_meta","payload":{"id":"019faf9d-2222-70b0-be6b-3ceacc350002","cwd":"/work/bravo"}}"#,
+            r#"{"timestamp":"2026-12-30T09:01:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"CODEX_BRAVO_SESSION_BODY shared_index_seed"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let rollout_unique = env
+        .codex_home
+        .join("sessions")
+        .join("rollout-unique.jsonl");
+    std::fs::write(
+        &rollout_unique,
+        [
+            r#"{"timestamp":"2026-12-30T09:02:00Z","type":"session_meta","payload":{"id":"019fb000-3333-70b0-be6b-3ceacc350003","cwd":"/work/charlie"}}"#,
+            r#"{"timestamp":"2026-12-30T09:02:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"CODEX_UNIQUE_PREFIX_BODY shared_index_seed"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let rollout_extended = env
+        .codex_home
+        .join("sessions")
+        .join("rollout-extended.jsonl");
+    std::fs::write(
+        &rollout_extended,
+        [
+            r#"{"timestamp":"2026-12-30T09:03:00Z","type":"session_meta","payload":{"id":"exact888-extended-70b0-be6b-3ceacc350004","cwd":"/work/delta"}}"#,
+            r#"{"timestamp":"2026-12-30T09:03:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"EXTENDED_PREFIX_SESSION_BODY shared_index_seed"}]}}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let gemini = env
+        .home
+        .join(".gemini");
+    let exact_ag = write_transcript(
+        &gemini,
+        "antigravity-cli",
+        "exact888",
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"EXACT_SHORT_ID_SESSION_BODY shared_index_seed"}"#,
+        ],
+    );
+
+    let seed = env.cli(&["search", "shared_index_seed"]);
+    assert!(
+        seed.status
+            .success()
+    );
+
+    let verify_matrix = |files_present: bool| {
+        // 1. Ambiguous 8-char prefix must fail in CLI (unqualified and source-qualified)
+        // and never leak either conversation's body.
+        for args in [
+            &["session", "019faf9d"][..],
+            &["session", "019faf9d", "--source", "codex"][..],
+        ] {
+            let out = env.cli(args);
+            assert!(
+                !out.status
+                    .success(),
+                "CLI {:?} (files_present={files_present}) must fail on ambiguous prefix",
+                args
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("Ambiguous session ID"));
+            assert!(!stdout.contains("CODEX_ALPHA_SESSION_BODY"));
+            assert!(!stdout.contains("CODEX_BRAVO_SESSION_BODY"));
+        }
+
+        // 2. Positive CLI cases: unique 8-char prefix, longer disambiguating prefix, full IDs, and exact ID over longer prefix.
+        let cli_unique = env.cli(&["session", "019fb000"]);
+        assert!(
+            cli_unique
+                .status
+                .success()
+        );
+        let cli_unique_out = String::from_utf8_lossy(&cli_unique.stdout);
+        assert!(cli_unique_out.contains(codex_id_unique));
+        assert!(cli_unique_out.contains("CODEX_UNIQUE_PREFIX_BODY"));
+
+        let cli_disambiguated = env.cli(&["session", "019faf9d-22"]);
+        assert!(
+            cli_disambiguated
+                .status
+                .success()
+        );
+        let disambiguated_out = String::from_utf8_lossy(&cli_disambiguated.stdout);
+        assert!(disambiguated_out.contains("CODEX_BRAVO_SESSION_BODY"));
+        assert!(!disambiguated_out.contains("CODEX_ALPHA_SESSION_BODY"));
+
+        let cli_full_a = env.cli(&["session", codex_id_a]);
+        assert!(
+            cli_full_a
+                .status
+                .success()
+        );
+        assert!(String::from_utf8_lossy(&cli_full_a.stdout).contains("CODEX_ALPHA_SESSION_BODY"));
+
+        let cli_full_b = env.cli(&["session", codex_id_b, "--source", "codex"]);
+        assert!(
+            cli_full_b
+                .status
+                .success()
+        );
+        assert!(String::from_utf8_lossy(&cli_full_b.stdout).contains("CODEX_BRAVO_SESSION_BODY"));
+
+        let cli_exact = env.cli(&["session", "exact888"]);
+        assert!(
+            cli_exact
+                .status
+                .success()
+        );
+        let exact_out = String::from_utf8_lossy(&cli_exact.stdout);
+        assert!(exact_out.contains("EXACT_SHORT_ID_SESSION_BODY"));
+        assert!(!exact_out.contains("EXTENDED_PREFIX_SESSION_BODY"));
+
+        let cli_extended = env.cli(&["session", codex_id_extended]);
+        assert!(
+            cli_extended
+                .status
+                .success()
+        );
+        assert!(
+            String::from_utf8_lossy(&cli_extended.stdout).contains("EXTENDED_PREFIX_SESSION_BODY")
+        );
+
+        // 3. MCP checks: ambiguous prefix rejected (unqualified, source-qualified, and summarize),
+        // while unique prefixes, disambiguated prefixes, full IDs, and exact IDs succeed.
+        let mcp = env.mcp_session(&[
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": { "session_id": "019faf9d" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": { "session_id": "019faf9d", "source": "codex" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "summarize_session",
+                    "arguments": { "session_id": "019faf9d" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": { "session_id": "019fb000" }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": {
+                        "session_id": "019faf9d-11",
+                        "include": ["tools"],
+                        "truncate_length": 0
+                    }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": { "session_id": codex_id_b }
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_session_messages",
+                    "arguments": { "session_id": "exact888" }
+                }
+            }),
+        ]);
+
+        assert_eq!(mcp.len(), 7);
+        for err_idx in [0, 1, 2] {
+            assert!(
+                mcp[err_idx]["error"].is_object(),
+                "MCP call {} must error on ambiguous prefix (files_present={files_present}): {}",
+                err_idx + 1,
+                mcp[err_idx]
+            );
+            assert!(
+                mcp[err_idx]["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Ambiguous session ID")
+            );
+        }
+
+        let mcp_unique = mcp[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(mcp_unique.contains("CODEX_UNIQUE_PREFIX_BODY"));
+
+        let mcp_alpha = mcp[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(mcp_alpha.contains("CODEX_ALPHA_SESSION_BODY"));
+        assert!(!mcp_alpha.contains("CODEX_BRAVO_SESSION_BODY"));
+        if files_present {
+            assert!(mcp_alpha.contains("SELECT alpha_tool_only"));
+        } else {
+            assert!(mcp_alpha.contains("from index"));
+        }
+
+        let mcp_bravo = mcp[5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(mcp_bravo.contains("CODEX_BRAVO_SESSION_BODY"));
+
+        let mcp_exact = mcp[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(mcp_exact.contains("EXACT_SHORT_ID_SESSION_BODY"));
+        assert!(!mcp_exact.contains("EXTENDED_PREFIX_SESSION_BODY"));
+    };
+
+    // Run matrix with all source files present on disk.
+    verify_matrix(true);
+
+    // Remove all source files so both CLI and MCP exercise retained-index fallback.
+    for path in [
+        &rollout_a,
+        &rollout_b,
+        &rollout_unique,
+        &rollout_extended,
+        &exact_ag,
+    ] {
+        std::fs::remove_file(path).unwrap();
+    }
+    verify_matrix(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_claude_web_discovery_repairs_restored_directory_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = IsolatedEnv::new();
+
+    // Before importing any Claude web archive, ordinary discovery must not
+    // materialize managed import directories.
+    let empty_search = env.cli(&["search", "nonexistent_term"]);
+    assert!(
+        empty_search
+            .status
+            .success()
+    );
+    let managed_root = env
+        .data
+        .join("agent-recall");
+    assert!(!managed_root.exists());
+
+    // Import a Claude web export via CLI.
+    let export_path = env
+        .home
+        .join("downloaded_conversations.json");
+    std::fs::write(
+        &export_path,
+        r#"[{"uuid":"web-perm-001","name":"Permission repair test","chat_messages":[{"uuid":"web-msg-1","text":"restored_claude_web_secret_phrase","sender":"human","created_at":"2026-12-30T10:00:00Z"}]}]"#,
+    )
+    .unwrap();
+    let import_out = env.cli(&[
+        "import",
+        "claude-web",
+        export_path
+            .to_str()
+            .unwrap(),
+    ]);
+    assert!(
+        import_out
+            .status
+            .success(),
+        "import failed: {}",
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+
+    let imports_dir = managed_root.join("imports");
+    let claude_web_dir = imports_dir.join("claude-web");
+    let artifact = claude_web_dir.join("conversation-web-perm-001.claude-web.json");
+    assert!(artifact.exists());
+
+    // Simulate a backup restore with broader modes (0755 on dirs, 0644 on artifact).
+    for dir in [&managed_root, &imports_dir, &claude_web_dir] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Ordinary Claude web search triggers discovery and must repair all three directories to 0700.
+    let search_out = env.cli(&[
+        "search",
+        "restored_claude_web_secret_phrase",
+        "--source",
+        "claude-web",
+    ]);
+    assert!(
+        search_out
+            .status
+            .success()
+    );
+    assert!(
+        String::from_utf8_lossy(&search_out.stdout).contains("restored_claude_web_secret_phrase")
+    );
+
+    for dir in [&managed_root, &imports_dir, &claude_web_dir] {
+        assert_eq!(
+            std::fs::metadata(dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "expected 0700 after discovery on {}",
+            dir.display()
+        );
+    }
+}
+
+#[test]
+fn cli_session_center_miss_leaves_first_message_unmarked_while_position_zero_match_marks_it() {
+    let env = IsolatedEnv::new();
+    let gemini = env
+        .home
+        .join(".gemini");
+    let session_id = "ag-center-marker-001";
+    let transcript = write_transcript(
+        &gemini,
+        "antigravity-cli",
+        session_id,
+        "transcript_full.jsonl",
+        &[
+            r#"{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-30T10:00:00Z","content":"FIRST_MESSAGE_AT_POSITION_ZERO"}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:02Z","content":"SECOND_MESSAGE_AT_POSITION_ONE"}"#,
+            r#"{"step_index":10,"type":"PLANNER_RESPONSE","created_at":"2026-12-30T10:00:10Z","content":"THIRD_MESSAGE_AT_STEP_TEN"}"#,
+        ],
+    );
+
+    // Seed index before testing both live-JSONL and retained-index session views.
+    let seed = env.cli(&[
+        "search",
+        "FIRST_MESSAGE_AT_POSITION_ZERO",
+        "--source",
+        "antigravity",
+    ]);
+    assert!(
+        seed.status
+            .success()
+    );
+
+    let check_center_behavior = |phase: &str| {
+        // 1. Missing ID (`absent-id`) with `-C 0` shows first message WITHOUT `»`.
+        let miss = env.cli(&["session", session_id, "--center", "absent-id", "-C", "0"]);
+        assert!(
+            miss.status
+                .success()
+        );
+        let miss_stdout = String::from_utf8_lossy(&miss.stdout);
+        let miss_stderr = String::from_utf8_lossy(&miss.stderr);
+        assert!(
+            miss_stderr.contains("Warning: message absent-id not found"),
+            "{phase}: expected miss warning, got stderr={miss_stderr}"
+        );
+        assert!(miss_stdout.contains("FIRST_MESSAGE_AT_POSITION_ZERO"));
+        assert!(!miss_stdout.contains("SECOND_MESSAGE_AT_POSITION_ONE"));
+        assert!(
+            !miss_stdout
+                .lines()
+                .any(|line| line.starts_with('»')),
+            "{phase}: missing --center ID must not mark first message with »:\n{miss_stdout}"
+        );
+
+        // 2. Absent `step-1` must not prefix-match `step-10` and must leave first message unmarked.
+        let step_miss = env.cli(&["session", session_id, "--center", "step-1", "-C", "0"]);
+        assert!(
+            step_miss
+                .status
+                .success()
+        );
+        let step_miss_stdout = String::from_utf8_lossy(&step_miss.stdout);
+        assert!(step_miss_stdout.contains("FIRST_MESSAGE_AT_POSITION_ZERO"));
+        assert!(!step_miss_stdout.contains("THIRD_MESSAGE_AT_STEP_TEN"));
+        assert!(
+            !step_miss_stdout
+                .lines()
+                .any(|line| line.starts_with('»')),
+            "{phase}: absent step-1 must not mark any message:\n{step_miss_stdout}"
+        );
+
+        // 3. Real match at position 0 (`step-0`) with `-C 0` MUST mark the first message with `»`.
+        let hit_zero = env.cli(&["session", session_id, "--center", "step-0", "-C", "0"]);
+        assert!(
+            hit_zero
+                .status
+                .success()
+        );
+        let hit_zero_stdout = String::from_utf8_lossy(&hit_zero.stdout);
+        let marked_lines: Vec<_> = hit_zero_stdout
+            .lines()
+            .filter(|line| line.starts_with('»'))
+            .collect();
+        assert_eq!(
+            marked_lines.len(),
+            1,
+            "{phase}: real match at index 0 must mark exactly one line:\n{hit_zero_stdout}"
+        );
+        assert!(marked_lines[0].contains("FIRST_MESSAGE_AT_POSITION_ZERO"));
+    };
+
+    // Exercise live source artifact path (`view_session`).
+    check_center_behavior("live-artifact");
+
+    // Remove transcript and exercise retained-index path (`view_session_from_results`).
+    std::fs::remove_file(&transcript).unwrap();
+    check_center_behavior("retained-index");
+}

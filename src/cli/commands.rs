@@ -130,6 +130,9 @@ pub enum CliCommands {
     Summary {
         /// Session ID to summarize
         session_id: String,
+        /// Source for an otherwise ambiguous session ID
+        #[arg(long)]
+        source: Option<String>,
     },
     /// Cache management
     Cache {
@@ -419,11 +422,19 @@ pub fn run_cli(verbose: u8, command: CliCommands) -> Result<()> {
                 ctx_after,
             )?;
         }
-        CliCommands::Summary { session_id } => {
+        CliCommands::Summary { session_id, source } => {
             let config = shared::get_config();
             let index_path = config.get_cache_dir()?;
             shared::auto_index(&index_path)?;
-            summarize_session(&index_path, session_id)?;
+            summarize_session(
+                &index_path,
+                session_id,
+                source
+                    .as_deref()
+                    .map(str::parse::<shared::Source>)
+                    .transpose()
+                    .map_err(|error| anyhow::anyhow!(error))?,
+            )?;
         }
         CliCommands::Cache { action } => {
             let config = shared::get_config();
@@ -1128,6 +1139,37 @@ fn percentage(numerator: usize, denominator: usize) -> f64 {
     }
 }
 
+fn compute_session_window<'a, T, F>(
+    items: &'a [T],
+    center_on: Option<&str>,
+    context_before: usize,
+    context_after: usize,
+    get_uuid: F,
+) -> (&'a [T], usize, Option<usize>)
+where
+    F: Fn(&T) -> &str,
+{
+    let total = items.len();
+    let Some(query_uuid) = center_on else {
+        return (items, 0, None);
+    };
+    let matched_idx = items
+        .iter()
+        .position(|item| get_uuid(item) == query_uuid)
+        .or_else(|| {
+            items
+                .iter()
+                .position(|item| shared::message_id_matches(get_uuid(item), query_uuid))
+        });
+    if matched_idx.is_none() {
+        eprintln!("Warning: message {query_uuid} not found, showing from start");
+    }
+    let anchor = matched_idx.unwrap_or(0);
+    let start = anchor.saturating_sub(context_before);
+    let end = (anchor + context_after + 1).min(total);
+    (&items[start..end], start, matched_idx)
+}
+
 fn view_session(
     index_path: &Path,
     session_id: String,
@@ -1137,81 +1179,85 @@ fn view_session(
     context_before: usize,
     context_after: usize,
 ) -> Result<()> {
-    let entries = if index_path.exists() {
-        let cache = CacheManager::new(index_path)?;
-        let search_engine = SearchEngine::new(
-            index_path,
-            cache
-                .get_session_counts()
-                .clone(),
-        )?;
-        let results = if let Some(source) = source {
-            search_engine.get_session_messages_for_source(source, &session_id)?
-        } else {
-            search_engine.get_session_messages(&session_id)?
-        };
-        if let Some(first) = results.first()
-            && first
-                .source_artifact
-                .exists()
-        {
-            let resolved_session_id = first
-                .session_id
-                .clone();
-            if first.source == shared::Source::Antigravity {
-                match shared::read_conversation(
-                    first.source,
-                    &first.source_artifact,
-                    &resolved_session_id,
-                    true,
-                ) {
-                    Ok(entries)
-                        if shared::is_complete_antigravity_update(entries.len(), results.len()) =>
-                    {
-                        entries
-                    }
-                    Ok(_) | Err(_) => {
-                        eprintln!(
-                            "Warning: Antigravity transcript incomplete or unreadable, falling back to index"
-                        );
-                        return view_session_from_results(
-                            results,
-                            &resolved_session_id,
-                            truncate_length,
-                            center_on,
-                            context_before,
-                            context_after,
-                        );
-                    }
-                }
-            } else {
-                shared::read_conversation(
-                    first.source,
-                    &first.source_artifact,
-                    &resolved_session_id,
-                    true,
-                )?
-            }
-        } else {
-            eprintln!(
-                "Warning: source artifact not found, falling back to index (content may be truncated)"
-            );
-            return view_session_from_results(
-                results,
-                &session_id,
-                truncate_length,
-                center_on,
-                context_before,
-                context_after,
-            );
-        }
-    } else {
+    if !index_path.exists() {
         println!("No JSONL file or index found for session: {session_id}");
         return Ok(());
+    }
+
+    let cache = CacheManager::new(index_path)?;
+    let search_engine = SearchEngine::new(
+        index_path,
+        cache
+            .get_session_counts()
+            .clone(),
+    )?;
+    let Some(resolved) = search_engine.resolve_conversation(source, &session_id)? else {
+        return view_session_from_results(
+            Vec::new(),
+            &session_id,
+            truncate_length,
+            center_on,
+            context_before,
+            context_after,
+        );
+    };
+
+    let resolved_session_id = resolved.session_id;
+    let entries = if let Some(artifact_path) = resolved
+        .source_artifact
+        .as_ref()
+        .filter(|path| path.exists())
+    {
+        if resolved.source == shared::Source::Antigravity {
+            match shared::read_conversation(
+                resolved.source,
+                artifact_path,
+                &resolved_session_id,
+                true,
+            ) {
+                Ok(entries)
+                    if shared::is_complete_antigravity_update(
+                        entries.len(),
+                        resolved
+                            .messages
+                            .len(),
+                    ) =>
+                {
+                    entries
+                }
+                Ok(_) | Err(_) => {
+                    eprintln!(
+                        "Warning: Antigravity transcript incomplete or unreadable, falling back to index"
+                    );
+                    return view_session_from_results(
+                        resolved.messages,
+                        &resolved_session_id,
+                        truncate_length,
+                        center_on,
+                        context_before,
+                        context_after,
+                    );
+                }
+            }
+        } else {
+            shared::read_conversation(resolved.source, artifact_path, &resolved_session_id, true)?
+        }
+    } else {
+        eprintln!(
+            "Warning: source artifact not found, falling back to index (content may be truncated)"
+        );
+        return view_session_from_results(
+            resolved.messages,
+            &resolved_session_id,
+            truncate_length,
+            center_on,
+            context_before,
+            context_after,
+        );
     };
 
     if entries.is_empty() {
-        println!("No messages found for session: {session_id}");
+        println!("No messages found for session: {resolved_session_id}");
         return Ok(());
     }
 
@@ -1222,33 +1268,22 @@ fn view_session(
     let total = displayable.len();
 
     if total == 0 {
-        println!("No displayable messages for session: {session_id}");
+        println!("No displayable messages for session: {resolved_session_id}");
         return Ok(());
     }
 
     // Determine window: center_on mode vs full session
-    let (window, window_start, center_idx) = if let Some(ref uuid) = center_on {
-        let idx = displayable
-            .iter()
-            .position(|m| m.uuid == *uuid)
-            .or_else(|| {
-                displayable
-                    .iter()
-                    .position(|m| {
-                        m.uuid
-                            .starts_with(uuid.as_str())
-                    })
-            })
-            .unwrap_or_else(|| {
-                eprintln!("Warning: message {uuid} not found, showing from start");
-                0
-            });
-        let start = idx.saturating_sub(context_before);
-        let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], start, Some(idx))
-    } else {
-        (&displayable[..], 0, None)
-    };
+    let (window, window_start, center_idx) = compute_session_window(
+        &displayable,
+        center_on.as_deref(),
+        context_before,
+        context_after,
+        |entry| {
+            entry
+                .uuid
+                .as_str()
+        },
+    );
 
     let project_path = shared::home_to_tilde(&entries[0].project_path);
     let time_range = format!(
@@ -1267,7 +1302,7 @@ fn view_session(
         println!(
             "📁 {} 🗒️ {} ({}/{} msgs) ⏱️ {}",
             project_path,
-            session_id,
+            resolved_session_id,
             window.len(),
             total,
             time_range
@@ -1275,7 +1310,7 @@ fn view_session(
     } else {
         println!(
             "📁 {} 🗒️ {} ({} msgs) ⏱️ {}",
-            project_path, session_id, total, time_range
+            project_path, resolved_session_id, total, time_range
         );
     }
 
@@ -1412,25 +1447,22 @@ fn view_session_from_results(
         .collect();
     let total = displayable.len();
 
-    let (window, window_start, center_idx) = if let Some(ref uuid) = center_on {
-        let idx = displayable
-            .iter()
-            .position(|m| m.uuid == *uuid)
-            .or_else(|| {
-                displayable
-                    .iter()
-                    .position(|m| {
-                        m.uuid
-                            .starts_with(uuid.as_str())
-                    })
-            })
-            .unwrap_or(0);
-        let start = idx.saturating_sub(context_before);
-        let end = (idx + context_after + 1).min(total);
-        (&displayable[start..end], start, Some(idx))
-    } else {
-        (&displayable[..], 0, None)
-    };
+    if total == 0 {
+        println!("No displayable messages for session: {session_id}");
+        return Ok(());
+    }
+
+    let (window, window_start, center_idx) = compute_session_window(
+        &displayable,
+        center_on.as_deref(),
+        context_before,
+        context_after,
+        |result| {
+            result
+                .uuid
+                .as_str()
+        },
+    );
 
     let project_path = results[0].project_path_display();
     let time_range = format!(
@@ -1511,7 +1543,11 @@ fn view_session_from_results(
     Ok(())
 }
 
-fn summarize_session(index_path: &Path, session_id: String) -> Result<()> {
+fn summarize_session(
+    index_path: &Path,
+    session_id: String,
+    source: Option<shared::Source>,
+) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -1527,7 +1563,10 @@ fn summarize_session(index_path: &Path, session_id: String) -> Result<()> {
             .get_session_counts()
             .clone(),
     )?;
-    let mut results = search_engine.get_session_messages(&session_id)?;
+    let mut results = search_engine
+        .resolve_conversation(source, &session_id)?
+        .map(|resolved| resolved.messages)
+        .unwrap_or_default();
 
     if results.is_empty() {
         println!("No messages found for session: {session_id}");

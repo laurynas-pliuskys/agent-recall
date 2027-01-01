@@ -348,6 +348,8 @@ Adding the native `antigravity` source does not change the Tantivy schema, so ex
 
 > **Warning:** Do not use `agent-recall cache clear` or `agent-recall index rebuild --allow-history-loss` to roll back. Clearing or rebuilding the cache permanently loses retained conversations whose original source transcripts are no longer on disk. Always roll back by restoring the complete pre-upgrade cache snapshot.
 
+> **Note (shorter transcript rewrites):** To protect retained history against mid-write truncation, Antigravity incremental updates and session reads accept a replacement transcript only when it contains at least as many indexable `USER_INPUT`/`PLANNER_RESPONSE` messages as already indexed for that session. If a session file is rewritten with fewer indexable messages than before, the previously indexed history is retained and the file remains pending until it reaches the prior message count (or a full `index rebuild` is run).
+
 ## Troubleshooting
 
 ### Getting Help
